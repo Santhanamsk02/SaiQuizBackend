@@ -1,0 +1,191 @@
+from datetime import datetime, timezone
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import relationship
+
+from app.db.session import Base
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(150), nullable=False)
+    email = Column(String(255), unique=True, index=True, nullable=False)
+    phone = Column(String(30), nullable=True, index=True)
+    role = Column(String(20), nullable=False, index=True)  # "admin" | "student"
+    password_hash = Column(String(255), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    created_quizzes = relationship("Quiz", back_populates="created_by", foreign_keys="Quiz.created_by_id")
+    bank_items = relationship("QuestionBankItem", back_populates="created_by", foreign_keys="QuestionBankItem.created_by_id")
+    assignments = relationship(
+        "QuizAssignment",
+        back_populates="student",
+        foreign_keys="QuizAssignment.student_id",
+        cascade="all, delete-orphan",
+    )
+    attempts = relationship(
+        "QuizAttempt",
+        back_populates="student",
+        foreign_keys="QuizAttempt.student_id",
+        cascade="all, delete-orphan",
+    )
+
+
+class QuestionBankItem(Base):
+    __tablename__ = "question_bank"
+
+    id = Column(Integer, primary_key=True, index=True)
+    subject = Column(String(120), nullable=False, index=True)
+    topic = Column(String(120), nullable=False, index=True)
+    question_type = Column(String(20), nullable=False, index=True)  # "mcq" | "fillup" | "match" | "true_false"
+    prompt = Column(Text, nullable=False)
+    marks = Column(Float, nullable=False, default=1.0)
+    payload = Column(JSON, nullable=False)
+    created_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    created_by = relationship("User", back_populates="bank_items", foreign_keys=[created_by_id])
+
+
+class Quiz(Base):
+    __tablename__ = "quizzes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(200), nullable=False)
+    description = Column(Text, nullable=True)
+    duration_minutes = Column(Integer, nullable=False, default=30)
+    passing_percentage = Column(Float, nullable=False, default=50.0)
+    max_violations = Column(Integer, nullable=False, default=3)
+    shuffle_questions = Column(Boolean, nullable=False, default=False)
+    show_answer = Column(Boolean, nullable=False, default=False)
+    questions_to_ask = Column(Integer, nullable=True)  # None => ask all questions in pool
+    max_attempts = Column(Integer, nullable=False, default=1)
+    created_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    created_by = relationship("User", back_populates="created_quizzes", foreign_keys=[created_by_id])
+    questions = relationship(
+        "Question",
+        back_populates="quiz",
+        order_by="Question.order_index",
+        cascade="all, delete-orphan",
+    )
+    assignments = relationship(
+        "QuizAssignment",
+        back_populates="quiz",
+        cascade="all, delete-orphan",
+    )
+    attempts = relationship(
+        "QuizAttempt",
+        back_populates="quiz",
+        cascade="all, delete-orphan",
+    )
+
+
+class Question(Base):
+    __tablename__ = "questions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    quiz_id = Column(Integer, ForeignKey("quizzes.id", ondelete="CASCADE"), nullable=False, index=True)
+    bank_item_id = Column(Integer, ForeignKey("question_bank.id", ondelete="SET NULL"), nullable=True, index=True)
+    order_index = Column(Integer, nullable=False, default=0)
+    question_type = Column(String(20), nullable=False)  # "mcq" | "fillup" | "match" | "true_false"
+    prompt = Column(Text, nullable=False)
+    marks = Column(Float, nullable=False, default=1.0)
+    payload = Column(JSON, nullable=False)
+
+    quiz = relationship("Quiz", back_populates="questions")
+
+
+class QuizAssignment(Base):
+    __tablename__ = "quiz_assignments"
+    __table_args__ = (UniqueConstraint("quiz_id", "student_id", name="uq_quiz_student_assignment"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    quiz_id = Column(Integer, ForeignKey("quizzes.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    assigned_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    due_at = Column(DateTime(timezone=True), nullable=True)
+    status = Column(String(30), nullable=False, default="pending")  # "pending" | "in_progress" | "completed" | "terminated"
+    assigned_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    quiz = relationship("Quiz", back_populates="assignments")
+    student = relationship("User", back_populates="assignments", foreign_keys=[student_id])
+    assigned_by = relationship("User", foreign_keys=[assigned_by_id])
+    attempts = relationship(
+        "QuizAttempt",
+        back_populates="assignment",
+        order_by="QuizAttempt.attempt_number",
+        cascade="all, delete-orphan",
+    )
+
+
+class QuizAttempt(Base):
+    __tablename__ = "quiz_attempts"
+    __table_args__ = (
+        UniqueConstraint("assignment_id", "attempt_number", name="uq_assignment_attempt_number"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    assignment_id = Column(
+        Integer,
+        ForeignKey("quiz_assignments.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    attempt_number = Column(Integer, nullable=False, default=1)
+    quiz_id = Column(Integer, ForeignKey("quizzes.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    status = Column(String(30), nullable=False, default="in_progress")  # "in_progress" | "submitted" | "terminated_malpractice" | "timed_out"
+    started_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    submitted_at = Column(DateTime(timezone=True), nullable=True)
+    draft_answers = Column(JSON, nullable=False, default=dict)
+    locked_answers = Column(JSON, nullable=False, default=dict)
+    match_shuffles = Column(JSON, nullable=False, default=dict)
+    question_order = Column(JSON, nullable=False, default=list)
+    score = Column(Float, nullable=True)
+    max_score = Column(Float, nullable=False, default=0.0)
+    percentage = Column(Float, nullable=True)
+    passed = Column(Boolean, nullable=True)
+    violation_count = Column(Integer, nullable=False, default=0)
+    graded_details = Column(JSON, nullable=True)
+
+    assignment = relationship("QuizAssignment", back_populates="attempts")
+    quiz = relationship("Quiz", back_populates="attempts")
+    student = relationship("User", back_populates="attempts", foreign_keys=[student_id])
+    violations = relationship(
+        "ViolationLog",
+        back_populates="attempt",
+        order_by="ViolationLog.occurred_at",
+        cascade="all, delete-orphan",
+    )
+
+
+class ViolationLog(Base):
+    __tablename__ = "violation_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    attempt_id = Column(Integer, ForeignKey("quiz_attempts.id", ondelete="CASCADE"), nullable=False, index=True)
+    violation_type = Column(String(50), nullable=False)
+    details = Column(String(255), nullable=True)
+    occurred_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    attempt = relationship("QuizAttempt", back_populates="violations")
