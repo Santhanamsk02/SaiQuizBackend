@@ -40,8 +40,13 @@ from app.schemas.admin import (
 )
 from app.services.bulk_import import (
     build_sample_csv_bytes,
+    build_sample_docx_bytes,
     build_sample_xlsx_bytes,
     parse_questions_file,
+)
+from app.services.sections import (
+    compute_sections_effective_count,
+    validate_sections_capacity,
 )
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
@@ -92,9 +97,16 @@ def _quiz_to_summary(quiz: Quiz) -> QuizSummaryOut:
         1 for a in assignments if any(att.status != "in_progress" for att in (a.attempts or []))
     )
     pool_count = len(questions)
-    effective_count = (
-        min(quiz.questions_to_ask, pool_count) if quiz.questions_to_ask else pool_count
-    )
+    raw_sections = quiz.sections or []
+    if quiz.questions_to_ask:
+        effective_count = min(quiz.questions_to_ask, pool_count)
+    elif raw_sections:
+        effective_count = compute_sections_effective_count(
+            [s for s in raw_sections if isinstance(s, dict)], questions
+        )
+    else:
+        effective_count = pool_count
+
     return QuizSummaryOut(
         id=quiz.id,
         title=quiz.title,
@@ -107,12 +119,60 @@ def _quiz_to_summary(quiz: Quiz) -> QuizSummaryOut:
         questions_to_ask=quiz.questions_to_ask,
         effective_question_count=effective_count,
         max_attempts=quiz.max_attempts or 1,
+        sections=[s for s in raw_sections if isinstance(s, dict)],
         question_count=pool_count,
         total_marks=round(sum(float(q.marks) for q in questions), 2),
         assigned_count=len(assignments),
         completed_count=completed_count,
         created_at=_ensure_utc(quiz.created_at),
     )
+
+
+def _sync_coding_questions_to_bank(db: Session, admin_id: int, questions: List[Question]) -> None:
+    """Automatically save newly created coding questions into the Question Bank."""
+    for q in questions:
+        if q.question_type != "coding" or q.bank_item_id is not None:
+            continue
+        payload = q.payload or {}
+        title = str(payload.get("title") or "").strip()
+        topic = str(payload.get("topic") or "Java Coding").strip() or "Java Coding"
+        existing_candidates = (
+            db.query(QuestionBankItem)
+            .filter(
+                QuestionBankItem.question_type == "coding",
+                QuestionBankItem.prompt == q.prompt,
+            )
+            .all()
+        )
+        matched = next(
+            (
+                item
+                for item in existing_candidates
+                if str((item.payload or {}).get("title") or "").strip() == title
+            ),
+            None,
+        )
+        if matched is not None:
+            q.bank_item_id = matched.id
+            if payload.get("input_testcases") and not all(
+                tc.get("expected") is not None
+                for tc in (matched.payload or {}).get("input_testcases", [])
+            ):
+                matched.payload = payload
+            continue
+
+        bank_item = QuestionBankItem(
+            subject="Java Coding",
+            topic=topic,
+            question_type="coding",
+            prompt=q.prompt,
+            marks=q.marks,
+            payload=payload,
+            created_by_id=admin_id,
+        )
+        db.add(bank_item)
+        db.flush()
+        q.bank_item_id = bank_item.id
 
 
 def _build_attempt_result_row(
@@ -268,6 +328,18 @@ def download_xlsx_template(_: User = Depends(require_admin)):
     )
 
 
+@router.get("/templates/questions.docx")
+def download_docx_template(_: User = Depends(require_admin)):
+    data = build_sample_docx_bytes()
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={
+            "Content-Disposition": 'attachment; filename="quizportal_questions_template.docx"'
+        },
+    )
+
+
 # ---------------- Question Bank ----------------
 @router.get("/question-bank", response_model=QuestionBankListResponse)
 def list_question_bank(
@@ -275,6 +347,8 @@ def list_question_bank(
     topic: Optional[str] = Query(default=None),
     question_type: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
+    page: Optional[int] = Query(default=None, ge=1),
+    page_size: int = Query(default=50, ge=10, le=1000),
     _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
@@ -297,11 +371,21 @@ def list_question_bank(
             | func.lower(QuestionBankItem.topic).like(term)
         )
 
-    items = query.order_by(
+    total_count = query.count()
+    ordered_query = query.order_by(
         QuestionBankItem.subject.asc(),
         QuestionBankItem.topic.asc(),
         QuestionBankItem.created_at.desc(),
-    ).all()
+    )
+    total_pages = None
+    if page is not None:
+        total_pages = max(1, (total_count + page_size - 1) // page_size)
+        safe_page = min(page, total_pages)
+        items = ordered_query.offset((safe_page - 1) * page_size).limit(page_size).all()
+        resp_page = safe_page
+    else:
+        items = ordered_query.all()
+        resp_page = None
 
     grouped_map: dict[str, dict[str, List[QuestionBankItemOut]]] = defaultdict(lambda: defaultdict(list))
     out_items: List[QuestionBankItemOut] = []
@@ -343,7 +427,10 @@ def list_question_bank(
         )
 
     return QuestionBankListResponse(
-        total_count=len(out_items),
+        total_count=total_count,
+        page=resp_page,
+        page_size=page_size if resp_page is not None else None,
+        total_pages=total_pages,
         subjects=subjects_list,
         topics=topics_list,
         groups=groups,
@@ -457,6 +544,7 @@ async def parse_upload_questions_for_quiz(
     default_subject: str = Form("General"),
     default_topic: str = Form("General"),
     save_to_bank: bool = Form(False),
+    auto_save_coding: bool = Form(True),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
@@ -475,28 +563,51 @@ async def parse_upload_questions_for_quiz(
 
     previews: List[ParsedQuestionPreview] = []
     saved_count = 0
-    if save_to_bank:
-        bank_objs: List[QuestionBankItem] = []
-        for row in parsed:
-            obj = QuestionBankItem(
-                subject=row["subject"],
-                topic=row["topic"],
-                question_type=row["question_type"],
-                prompt=row["prompt"],
-                marks=row["marks"],
-                payload=row["payload"],
-                created_by_id=admin.id,
-            )
-            db.add(obj)
-            bank_objs.append(obj)
+    for row in parsed:
+        bank_id = None
+        if save_to_bank or (auto_save_coding and row["question_type"] == "coding"):
+            existing_id = None
+            if row["question_type"] == "coding":
+                title = str((row["payload"] or {}).get("title") or "").strip()
+                candidates = (
+                    db.query(QuestionBankItem)
+                    .filter(
+                        QuestionBankItem.question_type == "coding",
+                        QuestionBankItem.prompt == row["prompt"],
+                    )
+                    .all()
+                )
+                matched = next(
+                    (
+                        item
+                        for item in candidates
+                        if str((item.payload or {}).get("title") or "").strip() == title
+                    ),
+                    None,
+                )
+                if matched:
+                    existing_id = matched.id
+
+            if existing_id is not None:
+                bank_id = existing_id
+            else:
+                obj = QuestionBankItem(
+                    subject=row["subject"],
+                    topic=row["topic"],
+                    question_type=row["question_type"],
+                    prompt=row["prompt"],
+                    marks=row["marks"],
+                    payload=row["payload"],
+                    created_by_id=admin.id,
+                )
+                db.add(obj)
+                db.flush()
+                bank_id = obj.id
+                saved_count += 1
+        previews.append(ParsedQuestionPreview(**row, bank_item_id=bank_id))
+
+    if saved_count > 0:
         db.commit()
-        for obj, row in zip(bank_objs, parsed):
-            db.refresh(obj)
-            previews.append(ParsedQuestionPreview(**row, bank_item_id=obj.id))
-        saved_count = len(bank_objs)
-    else:
-        for row in parsed:
-            previews.append(ParsedQuestionPreview(**row, bank_item_id=None))
 
     return ParseUploadQuestionsResponse(
         count=len(previews),
@@ -657,6 +768,17 @@ def create_quiz(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
+    sections_data = [sec.model_dump() for sec in (payload.sections or [])]
+    if sections_data:
+        sec_errors = validate_sections_capacity(
+            sections_data,
+            [{"question_type": q.question_type, "section_id": q.section_id} for q in payload.questions],
+        )
+        if sec_errors:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=" | ".join(sec_errors),
+            )
     quiz = Quiz(
         title=payload.title,
         description=(payload.description or "").strip(),
@@ -667,6 +789,7 @@ def create_quiz(
         show_answer=payload.show_answer,
         questions_to_ask=payload.questions_to_ask,
         max_attempts=payload.max_attempts,
+        sections=sections_data,
         created_by_id=admin.id,
     )
     for idx, q_in in enumerate(payload.questions):
@@ -674,6 +797,7 @@ def create_quiz(
             Question(
                 order_index=idx,
                 bank_item_id=q_in.bank_item_id,
+                section_id=q_in.section_id,
                 question_type=q_in.question_type,
                 prompt=q_in.prompt,
                 marks=q_in.marks,
@@ -681,6 +805,8 @@ def create_quiz(
             )
         )
     db.add(quiz)
+    db.flush()
+    _sync_coding_questions_to_bank(db, admin.id, quiz.questions)
     db.commit()
     db.refresh(quiz)
 
@@ -720,7 +846,7 @@ def get_quiz_detail(
 def update_quiz(
     quiz_id: int,
     payload: QuizUpdate,
-    _: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     quiz = (
@@ -735,13 +861,26 @@ def update_quiz(
     if not quiz:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Quiz not found.")
 
-    if payload.questions is not None and any(bool(a.attempts) for a in quiz.assignments):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot replace questions after students have already started or completed this quiz.",
-        )
+    has_attempts = any(bool(a.attempts) for a in quiz.assignments)
+    should_replace_questions = payload.questions is not None
+    if payload.questions is not None and has_attempts:
+        existing_sigs = [
+            (q.question_type, q.prompt.strip(), float(q.marks), q.payload, q.bank_item_id)
+            for q in sorted(quiz.questions, key=lambda item: item.order_index)
+        ]
+        incoming_sigs = [
+            (q_in.question_type, q_in.prompt.strip(), float(q_in.marks), q_in.payload, q_in.bank_item_id)
+            for q_in in payload.questions
+        ]
+        if existing_sigs == incoming_sigs:
+            should_replace_questions = False
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot modify or replace questions after students have already started or completed this quiz.",
+            )
 
-    effective_pool_size = len(payload.questions) if payload.questions is not None else len(quiz.questions)
+    effective_pool_size = len(payload.questions) if should_replace_questions else len(quiz.questions)
     if "questions_to_ask" in payload.model_fields_set:
         if payload.questions_to_ask is not None and payload.questions_to_ask > effective_pool_size:
             raise HTTPException(
@@ -766,8 +905,24 @@ def update_quiz(
         quiz.show_answer = payload.show_answer
     if payload.max_attempts is not None:
         quiz.max_attempts = payload.max_attempts
+    if payload.sections is not None:
+        quiz.sections = [sec.model_dump() for sec in payload.sections]
 
-    if payload.questions is not None:
+    active_sections = quiz.sections or []
+    active_questions_for_check = (
+        [{"question_type": q.question_type, "section_id": q.section_id} for q in payload.questions]
+        if should_replace_questions
+        else quiz.questions
+    )
+    if active_sections:
+        sec_errors = validate_sections_capacity(active_sections, active_questions_for_check)
+        if sec_errors:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=" | ".join(sec_errors),
+            )
+
+    if should_replace_questions:
         quiz.questions.clear()
         db.flush()
         for idx, q_in in enumerate(payload.questions):
@@ -775,12 +930,15 @@ def update_quiz(
                 Question(
                     order_index=idx,
                     bank_item_id=q_in.bank_item_id,
+                    section_id=q_in.section_id,
                     question_type=q_in.question_type,
                     prompt=q_in.prompt,
                     marks=q_in.marks,
                     payload=q_in.payload,
                 )
             )
+        db.flush()
+        _sync_coding_questions_to_bank(db, admin.id, quiz.questions)
 
     db.commit()
     db.refresh(quiz)

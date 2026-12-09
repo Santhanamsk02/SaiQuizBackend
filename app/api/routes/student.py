@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import require_student
 from app.db.session import get_db
-from app.models.entities import Quiz, QuizAssignment, QuizAttempt, User, ViolationLog
+from app.models.entities import Question, Quiz, QuizAssignment, QuizAttempt, User, ViolationLog
 from app.schemas.student import (
     CheckAnswerRequest,
     CheckAnswerResponse,
@@ -25,6 +25,7 @@ from app.schemas.student import (
     SubmitAttemptRequest,
 )
 from app.services.grading import build_student_question_view, grade_attempt, grade_question
+from app.services.sections import allocate_section_questions
 
 router = APIRouter(prefix="/student", tags=["Student"])
 
@@ -43,8 +44,17 @@ def _merge_locked_draft_answers(attempt: QuizAttempt, incoming_answers: Dict) ->
     if attempt.quiz.show_answer:
         locked = attempt.locked_answers or {}
         existing_draft = attempt.draft_answers or {}
-        for qid_str in locked.keys():
-            if qid_str in existing_draft:
+        for qid_str, lock_info in locked.items():
+            if qid_str not in existing_draft:
+                continue
+            if isinstance(lock_info, dict) and lock_info.get("partial"):
+                existing_matches = dict((existing_draft.get(qid_str) or {}).get("matches") or {})
+                incoming_matches = dict((merged.get(qid_str) or {}).get("matches") or {})
+                for k, v in existing_matches.items():
+                    if v:
+                        incoming_matches[k] = v
+                merged[qid_str] = {"matches": incoming_matches}
+            else:
                 merged[qid_str] = existing_draft[qid_str]
     return merged
 
@@ -364,13 +374,23 @@ def start_or_resume_attempt(
             )
 
         pool = sorted(quiz.questions, key=lambda x: x.order_index)
-        target_count = (
-            min(quiz.questions_to_ask, len(pool)) if quiz.questions_to_ask else len(pool)
-        )
-        if quiz.questions_to_ask or quiz.shuffle_questions or max_attempts > 1:
-            selected_questions = random.sample(pool, target_count)
+        raw_sections = [s for s in (quiz.sections or []) if isinstance(s, dict) and s.get("id")]
+        section_map: Dict[str, str] = {}
+        if raw_sections:
+            selected_questions, section_map = allocate_section_questions(
+                raw_sections,
+                pool,
+                shuffle_within=bool(quiz.shuffle_questions),
+                multi_attempt_random=(max_attempts > 1),
+            )
         else:
-            selected_questions = pool[:target_count]
+            target_count = (
+                min(quiz.questions_to_ask, len(pool)) if quiz.questions_to_ask else len(pool)
+            )
+            if quiz.questions_to_ask or quiz.shuffle_questions or max_attempts > 1:
+                selected_questions = random.sample(pool, target_count)
+            else:
+                selected_questions = pool[:target_count]
 
         q_ids = [q.id for q in selected_questions]
 
@@ -393,6 +413,7 @@ def start_or_resume_attempt(
             locked_answers={},
             match_shuffles=match_shuffles,
             question_order=q_ids,
+            section_map=section_map,
             max_score=max_score,
             violation_count=0,
         )
@@ -407,10 +428,13 @@ def start_or_resume_attempt(
 
     q_map = {q.id: q for q in quiz.questions}
     ordered_ids = attempt.question_order or [q.id for q in sorted(quiz.questions, key=lambda x: x.order_index)]
+    attempt_section_map = attempt.section_map or {}
     questions_view = [
         build_student_question_view(
             q_map[qid],
             shuffled_right=(attempt.match_shuffles or {}).get(str(qid)),
+            section_id_override=attempt_section_map.get(str(qid)),
+            include_instant_key=bool(quiz.show_answer),
         )
         for qid in ordered_ids
         if qid in q_map
@@ -433,17 +457,28 @@ def start_or_resume_attempt(
         started_at=started_at,
         expires_at=expires_at,
         remaining_seconds=remaining_seconds,
+        sections=[s for s in (quiz.sections or []) if isinstance(s, dict)],
         questions=questions_view,
         draft_answers=attempt.draft_answers or {},
         revealed_answers=(attempt.locked_answers or {}) if quiz.show_answer else {},
     )
 
 
-def _get_active_student_attempt(db: Session, attempt_id: int, student_id: int) -> QuizAttempt:
+def _get_active_student_attempt(
+    db: Session,
+    attempt_id: int,
+    student_id: int,
+    load_questions: bool = True,
+) -> QuizAttempt:
+    quiz_loader = (
+        selectinload(QuizAttempt.quiz).selectinload(Quiz.questions)
+        if load_questions
+        else selectinload(QuizAttempt.quiz)
+    )
     attempt = (
         db.query(QuizAttempt)
         .options(
-            selectinload(QuizAttempt.quiz).selectinload(Quiz.questions),
+            quiz_loader,
             selectinload(QuizAttempt.assignment),
         )
         .filter(QuizAttempt.id == attempt_id, QuizAttempt.student_id == student_id)
@@ -461,7 +496,7 @@ def save_draft_answers(
     student: User = Depends(require_student),
     db: Session = Depends(get_db),
 ):
-    attempt = _get_active_student_attempt(db, attempt_id, student.id)
+    attempt = _get_active_student_attempt(db, attempt_id, student.id, load_questions=False)
     if _check_and_handle_timeout(db, attempt):
         return {"status": attempt.status, "saved": False, "timed_out": True}
     if attempt.status != "in_progress":
@@ -479,7 +514,7 @@ def check_and_lock_answer(
     student: User = Depends(require_student),
     db: Session = Depends(get_db),
 ):
-    attempt = _get_active_student_attempt(db, attempt_id, student.id)
+    attempt = _get_active_student_attempt(db, attempt_id, student.id, load_questions=False)
     if _check_and_handle_timeout(db, attempt):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Attempt time has expired.")
     if attempt.status != "in_progress":
@@ -494,41 +529,98 @@ def check_and_lock_answer(
     if attempt.question_order and payload.question_id not in attempt.question_order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question not part of this attempt.")
 
-    q_map = {q.id: q for q in attempt.quiz.questions}
-    question = q_map.get(payload.question_id)
+    question = (
+        db.query(Question)
+        .filter(Question.id == payload.question_id, Question.quiz_id == attempt.quiz_id)
+        .first()
+    )
     if not question:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question not found.")
 
     locked_map = dict(attempt.locked_answers or {})
-    if qid_str in locked_map:
-        existing = locked_map[qid_str]
-        return CheckAnswerResponse(**existing, locked=True, already_locked=True)
+    existing = locked_map.get(qid_str)
+    if existing and not (question.question_type == "match" and existing.get("partial")):
+        return CheckAnswerResponse(
+            **{k: v for k, v in existing.items() if k != "partial"},
+            locked=True,
+            already_locked=True,
+            partial=False,
+        )
 
-    graded = grade_question(question, payload.answer)
+    effective_answer = payload.answer
+    is_partial = False
+    if question.question_type == "match":
+        pairs = (question.payload or {}).get("pairs", [])
+        incoming_matches = dict((payload.answer or {}).get("matches") or {}) if isinstance(payload.answer, dict) else {}
+        existing_matches = dict(((attempt.draft_answers or {}).get(qid_str) or {}).get("matches") or {})
+        merged_matches = dict(incoming_matches)
+        # Preserve any pair choices that were already revealed/locked on earlier row selections
+        if existing and existing.get("partial"):
+            for k, v in existing_matches.items():
+                if v:
+                    merged_matches[k] = v
+        effective_answer = {"matches": merged_matches}
+        all_filled = len(pairs) > 0 and all(
+            bool(merged_matches.get(str(idx))) for idx in range(len(pairs))
+        )
+        is_partial = bool(payload.partial) and not all_filled
+
+    graded = grade_question(question, effective_answer)
     correct_opt_idx = (
         (question.payload or {}).get("correct_option_index")
         if question.question_type == "mcq"
         else None
     )
+    correct_answer_value = graded["correct_answer"]
+    if question.question_type == "coding":
+        # Never expose full Java solution code during instant check; return only failing testcase info.
+        raw_results = (
+            effective_answer.get("test_results")
+            if isinstance(effective_answer, dict)
+            else None
+        ) or []
+        input_cases = (question.payload or {}).get("input_testcases", [])
+        failing_cases = []
+        for idx, tc in enumerate(input_cases):
+            res_item = raw_results[idx] if idx < len(raw_results) and isinstance(raw_results[idx], dict) else {}
+            if res_item.get("passed") is True:
+                continue
+            failing_cases.append({
+                "index": idx + 1,
+                "label": tc.get("label") or f"Test Case {idx + 1}",
+                "is_sample": bool(tc.get("is_sample", idx < 2)),
+                "status": res_item.get("status") or ("Not Passing" if raw_results else "Not Evaluated"),
+                "input": tc.get("input"),
+                "expected": res_item.get("expectedDisplay") if res_item.get("expectedDisplay") is not None else tc.get("expected"),
+                "actual": res_item.get("actualDisplay"),
+            })
+        correct_answer_value = {"failing_testcases": failing_cases}
+
     reveal_record = {
         "question_id": question.id,
         "is_correct": graded["is_correct"],
         "earned_marks": graded["earned_marks"],
         "max_marks": graded["max_marks"],
         "student_answer": graded["student_answer"],
-        "correct_answer": graded["correct_answer"],
+        "correct_answer": correct_answer_value,
         "correct_option_index": correct_opt_idx,
+        "partial": is_partial,
     }
 
     locked_map[qid_str] = reveal_record
     draft_map = dict(attempt.draft_answers or {})
-    draft_map[qid_str] = payload.answer
+    draft_map[qid_str] = effective_answer
 
     attempt.locked_answers = locked_map
     attempt.draft_answers = draft_map
     db.commit()
 
-    return CheckAnswerResponse(**reveal_record, locked=True, already_locked=False)
+    return CheckAnswerResponse(
+        **{k: v for k, v in reveal_record.items() if k != "partial"},
+        locked=not is_partial,
+        already_locked=False,
+        partial=is_partial,
+    )
 
 
 @router.post("/attempts/{attempt_id}/violation", response_model=RecordViolationResponse)

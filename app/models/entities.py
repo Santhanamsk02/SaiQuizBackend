@@ -77,6 +77,7 @@ class Quiz(Base):
     show_answer = Column(Boolean, nullable=False, default=False)
     questions_to_ask = Column(Integer, nullable=True)  # None => ask all questions in pool
     max_attempts = Column(Integer, nullable=False, default=1)
+    sections = Column(JSON, nullable=False, default=list)
     created_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
@@ -106,8 +107,9 @@ class Question(Base):
     id = Column(Integer, primary_key=True, index=True)
     quiz_id = Column(Integer, ForeignKey("quizzes.id", ondelete="CASCADE"), nullable=False, index=True)
     bank_item_id = Column(Integer, ForeignKey("question_bank.id", ondelete="SET NULL"), nullable=True, index=True)
+    section_id = Column(String(64), nullable=True, index=True)
     order_index = Column(Integer, nullable=False, default=0)
-    question_type = Column(String(20), nullable=False)  # "mcq" | "fillup" | "match" | "true_false"
+    question_type = Column(String(20), nullable=False)  # "mcq" | "fillup" | "match" | "true_false" | "coding"
     prompt = Column(Text, nullable=False)
     marks = Column(Float, nullable=False, default=1.0)
     payload = Column(JSON, nullable=False)
@@ -161,6 +163,7 @@ class QuizAttempt(Base):
     locked_answers = Column(JSON, nullable=False, default=dict)
     match_shuffles = Column(JSON, nullable=False, default=dict)
     question_order = Column(JSON, nullable=False, default=list)
+    section_map = Column(JSON, nullable=False, default=dict)
     score = Column(Float, nullable=True)
     max_score = Column(Float, nullable=False, default=0.0)
     percentage = Column(Float, nullable=True)

@@ -53,7 +53,48 @@ class StudentPasswordResetResponse(BaseModel):
 
 
 # --- Quiz & Question Management ---
-QuestionType = Literal["mcq", "fillup", "match", "true_false"]
+QuestionType = Literal["mcq", "fillup", "match", "true_false", "coding"]
+ALLOWED_JAVA_TYPES = {
+    "int",
+    "long",
+    "double",
+    "boolean",
+    "String",
+    "int[]",
+    "long[]",
+    "double[]",
+    "String[]",
+    "int[][]",
+    "void",
+}
+
+
+def _build_default_java_starter(method_def: Dict[str, Any]) -> str:
+    class_name = method_def.get("className") or "Solution"
+    method_name = method_def.get("methodName") or "solve"
+    return_type = method_def.get("returnType") or "int"
+    params = method_def.get("params") or []
+    param_str = ", ".join(f"{p['type']} {p['name']}" for p in params)
+    default_return = {
+        "void": "",
+        "int": "        return 0;",
+        "long": "        return 0L;",
+        "double": "        return 0.0;",
+        "boolean": "        return false;",
+        "String": '        return "";',
+        "int[]": "        return new int[0];",
+        "long[]": "        return new long[0];",
+        "double[]": "        return new double[0];",
+        "String[]": "        return new String[0];",
+        "int[][]": "        return new int[0][0];",
+    }.get(return_type, "        return null;")
+    body = f"\n{default_return}\n" if default_return else "\n"
+    return (
+        "import java.util.*;\n\n"
+        f"class {class_name} {{\n"
+        f"    public {return_type} {method_name}({param_str}) {{{body}    }}\n"
+        "}\n"
+    )
 
 
 def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, Any]) -> Dict[str, Any]:
@@ -99,11 +140,152 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
             cleaned_pairs.append({"left": left, "right": right})
         return {"pairs": cleaned_pairs}
 
+    if q_type == "coding":
+        title = str(p.get("title", "")).strip()
+        description = str(p.get("description", "")).strip()
+        topic = str(p.get("topic", "") or "Java Coding").strip()
+        difficulty = str(p.get("difficulty", "") or "Medium").strip()
+        if difficulty not in {"Easy", "Medium", "Hard"}:
+            difficulty = "Medium"
+        hint = str(p.get("hint", "") or "").strip()
+
+        if not title:
+            raise ValueError("Coding question requires a title")
+        if not description:
+            raise ValueError("Coding question requires a description")
+
+        raw_constraints = p.get("constraints") or []
+        if isinstance(raw_constraints, str):
+            raw_constraints = raw_constraints.splitlines()
+        if not isinstance(raw_constraints, list):
+            raise ValueError("Coding constraints must be a list of lines")
+        constraints = [str(item).strip() for item in raw_constraints if str(item).strip()]
+
+        raw_examples = p.get("example_testcases") or []
+        if not isinstance(raw_examples, list):
+            raise ValueError("example_testcases must be a list")
+        example_testcases = []
+        for ex in raw_examples:
+            if not isinstance(ex, dict):
+                raise ValueError("Each example testcase must be an object")
+            ex_in = str(ex.get("input", "")).strip()
+            ex_out = str(ex.get("output", "")).strip()
+            ex_exp = str(ex.get("explanation", "") or ex.get("description", "") or "").strip()
+            if not ex_in or not ex_out:
+                raise ValueError("Each example testcase requires input and output")
+            example_testcases.append({
+                "input": ex_in,
+                "output": ex_out,
+                "explanation": ex_exp,
+            })
+
+        method_raw = p.get("method_definition")
+        if not isinstance(method_raw, dict):
+            raise ValueError("Coding question requires method_definition")
+        class_name = str(method_raw.get("className", "") or "Solution").strip() or "Solution"
+        method_name = str(method_raw.get("methodName", "")).strip()
+        return_type = str(method_raw.get("returnType", "") or "int").strip()
+        comparison = str(method_raw.get("comparison", "") or "exact").strip()
+        if comparison not in {"exact", "unordered_int_array"}:
+            comparison = "exact"
+        if not method_name:
+            raise ValueError("method_definition requires methodName")
+        if return_type not in ALLOWED_JAVA_TYPES:
+            raise ValueError(f"Unsupported Java returnType: {return_type}")
+
+        raw_params = method_raw.get("params") or []
+        if not isinstance(raw_params, list):
+            raise ValueError("method_definition params must be a list")
+        params = []
+        for prm in raw_params:
+            if not isinstance(prm, dict):
+                raise ValueError("Each method parameter must have name and type")
+            p_name = str(prm.get("name", "")).strip()
+            p_type = str(prm.get("type", "")).strip()
+            if not p_name or p_type not in (ALLOWED_JAVA_TYPES - {"void"}):
+                raise ValueError(f"Invalid method parameter: {p_name} ({p_type})")
+            params.append({"name": p_name, "type": p_type})
+
+        method_definition = {
+            "className": class_name,
+            "methodName": method_name,
+            "returnType": return_type,
+            "params": params,
+            "comparison": comparison,
+            "starter_code": "",
+        }
+        starter_code = str(method_raw.get("starter_code", "") or "").strip()
+        method_definition["starter_code"] = starter_code or _build_default_java_starter(method_definition)
+
+        solution = str(p.get("solution", "") or "").strip()
+        if not solution:
+            raise ValueError("Coding question requires a Java solution")
+
+        raw_inputs = p.get("input_testcases") or []
+        if not isinstance(raw_inputs, list) or len(raw_inputs) < 1:
+            raise ValueError("Coding question requires at least 1 input testcase")
+        input_testcases = []
+        for idx, tc in enumerate(raw_inputs):
+            if not isinstance(tc, dict):
+                raise ValueError("Each input testcase must be an object")
+            label = str(tc.get("label", "") or f"Test Case {idx + 1}").strip()
+            tc_input = tc.get("input")
+            if not isinstance(tc_input, dict):
+                raise ValueError(f"Input testcase '{label}' must map parameter names to values")
+            for prm in params:
+                if prm["name"] not in tc_input:
+                    raise ValueError(f"Input testcase '{label}' is missing parameter '{prm['name']}'")
+            input_testcases.append({
+                "label": label,
+                "input": tc_input,
+                "expected": tc.get("expected"),
+                "is_sample": bool(tc.get("is_sample", idx < 2)),
+            })
+
+        return {
+            "title": title,
+            "description": description,
+            "topic": topic,
+            "difficulty": difficulty,
+            "hint": hint,
+            "constraints": constraints,
+            "example_testcases": example_testcases,
+            "method_definition": method_definition,
+            "solution": solution,
+            "input_testcases": input_testcases,
+        }
+
     # true_false
     correct_answer = p.get("correct_answer")
     if not isinstance(correct_answer, bool):
         raise ValueError("True/False question requires a boolean correct_answer")
     return {"correct_answer": correct_answer}
+
+
+class QuizSectionIn(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=120)
+    description: Optional[str] = Field(default="", max_length=500)
+    allowed_types: List[QuestionType] = Field(
+        default_factory=lambda: ["mcq", "fillup", "match", "true_false", "coding"]
+    )
+    questions_to_ask: Optional[int] = Field(default=None, ge=1, le=500)
+
+    @field_validator("id", "title")
+    @classmethod
+    def clean_section_fields(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Section id and title cannot be blank")
+        return cleaned
+
+
+class QuizSectionOut(BaseModel):
+    id: str
+    title: str
+    description: Optional[str] = ""
+    allowed_types: List[str] = Field(default_factory=list)
+    questions_to_ask: Optional[int] = None
 
 
 class QuestionIn(BaseModel):
@@ -112,6 +294,7 @@ class QuestionIn(BaseModel):
     marks: float = Field(default=1.0, gt=0, le=100)
     payload: Dict[str, Any]
     bank_item_id: Optional[int] = None
+    section_id: Optional[str] = Field(default=None, max_length=64)
 
     @field_validator("prompt")
     @classmethod
@@ -131,6 +314,7 @@ class QuestionOut(BaseModel):
     id: int
     order_index: int
     bank_item_id: Optional[int] = None
+    section_id: Optional[str] = None
     question_type: QuestionType
     prompt: str
     marks: float
@@ -189,6 +373,9 @@ class QuestionBankSubjectGroup(BaseModel):
 
 class QuestionBankListResponse(BaseModel):
     total_count: int
+    page: Optional[int] = None
+    page_size: Optional[int] = None
+    total_pages: Optional[int] = None
     subjects: List[str]
     topics: List[str]
     groups: List[QuestionBankSubjectGroup]
@@ -226,6 +413,7 @@ class QuizCreate(BaseModel):
     show_answer: bool = False
     questions_to_ask: Optional[int] = Field(default=None, ge=1, le=5000)
     max_attempts: int = Field(default=1, ge=1, le=100)
+    sections: List[QuizSectionIn] = Field(default_factory=list)
     questions: List[QuestionIn] = Field(min_length=1)
 
     @field_validator("title")
@@ -242,6 +430,10 @@ class QuizCreate(BaseModel):
             raise ValueError(
                 f"Questions to ask ({self.questions_to_ask}) cannot exceed total questions in pool ({len(self.questions)})."
             )
+        if self.sections:
+            section_ids = [sec.id for sec in self.sections]
+            if len(section_ids) != len(set(section_ids)):
+                raise ValueError("Section IDs must be unique.")
         return self
 
 
@@ -255,6 +447,7 @@ class QuizUpdate(BaseModel):
     show_answer: Optional[bool] = None
     questions_to_ask: Optional[int] = Field(default=None, ge=1, le=5000)
     max_attempts: Optional[int] = Field(default=None, ge=1, le=100)
+    sections: Optional[List[QuizSectionIn]] = None
     questions: Optional[List[QuestionIn]] = Field(default=None, min_length=1)
 
 
@@ -270,6 +463,7 @@ class QuizSummaryOut(BaseModel):
     questions_to_ask: Optional[int] = None
     effective_question_count: int
     max_attempts: int
+    sections: List[QuizSectionOut] = Field(default_factory=list)
     question_count: int
     total_marks: float
     assigned_count: int

@@ -303,7 +303,7 @@ def test_question_bank_excel_csv_upload_and_multi_attempt_random_subset(client: 
         },
     )
     assert upload_res.status_code == 201, upload_res.text
-    assert upload_res.json()["imported_count"] == 4
+    assert upload_res.json()["imported_count"] == 5
 
     # 3. Also upload CSV to Question Bank under another Subject/Topic
     csv_content = (
@@ -551,3 +551,398 @@ def test_show_answer_single_select_lock_and_student_full_results(client: TestCli
     assert len(full["by_question_type"]) == 2
     assert len(full["attempts"]) == 1
     assert full["attempts"][0]["quiz_title"] == "Instant Feedback Practice Quiz"
+
+
+def test_custom_sections_coding_bank_sync_and_testcase_grading(client):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    coding_payload = {
+        "title": "Two Sum",
+        "topic": "Arrays & Hashing",
+        "difficulty": "Easy",
+        "description": "Given an integer array nums and target, return indices adding up to target.",
+        "hint": "Track seen values in a HashMap.",
+        "constraints": ["2 <= nums.length <= 10^4"],
+        "example_testcases": [
+            {
+                "input": "nums = [2, 7, 11, 15], target = 9",
+                "output": "[0, 1]",
+                "explanation": "nums[0] + nums[1] == 9",
+            }
+        ],
+        "method_definition": {
+            "className": "Solution",
+            "methodName": "twoSum",
+            "returnType": "int[]",
+            "params": [
+                {"name": "nums", "type": "int[]"},
+                {"name": "target", "type": "int"},
+            ],
+            "comparison": "unordered_int_array",
+        },
+        "solution": "class Solution { public int[] twoSum(int[] nums, int target) { return new int[]{0, 1}; } }",
+        "input_testcases": [
+            {"label": "Sample 1", "input": {"nums": [2, 7, 11, 15], "target": 9}, "expected": [0, 1], "is_sample": True},
+            {"label": "Sample 2", "input": {"nums": [3, 2, 4], "target": 6}, "expected": [1, 2], "is_sample": True},
+            {"label": "Hidden 1", "input": {"nums": [3, 3], "target": 6}, "expected": [0, 1], "is_sample": False},
+            {"label": "Hidden 2", "input": {"nums": [-3, 4, 3, 90], "target": 0}, "expected": [0, 2], "is_sample": False},
+        ],
+    }
+
+    quiz_res = client.post(
+        "/api/admin/quizzes",
+        headers=admin_headers,
+        json={
+            "title": "Java Sectioned Assessment",
+            "description": "3 customizable sections including Java Coding.",
+            "duration_minutes": 45,
+            "passing_percentage": 50,
+            "max_violations": 3,
+            "shuffle_questions": False,
+            "max_attempts": 1,
+            "sections": [
+                {
+                    "id": "sec-1",
+                    "title": "Section 1: MCQ & Fillup",
+                    "description": "Core Java questions",
+                    "allowed_types": ["mcq", "fillup"],
+                },
+                {
+                    "id": "sec-2",
+                    "title": "Section 2: Match & True/False",
+                    "description": "Concepts",
+                    "allowed_types": ["match", "true_false"],
+                },
+                {
+                    "id": "sec-3",
+                    "title": "Section 3: Java Coding",
+                    "description": "LeetCode execution",
+                    "allowed_types": ["coding"],
+                },
+            ],
+            "questions": [
+                {
+                    "section_id": "sec-1",
+                    "question_type": "mcq",
+                    "prompt": "Which keyword inherits a class in Java?",
+                    "marks": 2,
+                    "payload": {"options": ["implements", "extends", "inherits", "super"], "correct_option_index": 1},
+                },
+                {
+                    "section_id": "sec-2",
+                    "question_type": "true_false",
+                    "prompt": "Java strings are immutable.",
+                    "marks": 2,
+                    "payload": {"correct_answer": True},
+                },
+                {
+                    "section_id": "sec-3",
+                    "question_type": "coding",
+                    "prompt": "Find two indices that sum to target.",
+                    "marks": 10,
+                    "payload": coding_payload,
+                },
+            ],
+        },
+    )
+    assert quiz_res.status_code == 201, quiz_res.text
+    quiz = quiz_res.json()
+    assert len(quiz["sections"]) == 3
+    coding_q = next(q for q in quiz["questions"] if q["question_type"] == "coding")
+    assert coding_q["section_id"] == "sec-3"
+    assert coding_q["bank_item_id"] is not None
+
+    # Verify automatic save to Question Bank without duplicates
+    bank_res = client.get("/api/admin/question-bank?question_type=coding", headers=admin_headers)
+    assert bank_res.status_code == 200
+    bank_items = bank_res.json()["items"]
+    matched_bank = next((item for item in bank_items if item["id"] == coding_q["bank_item_id"]), None)
+    assert matched_bank is not None
+    assert matched_bank["subject"] == "Java Coding"
+    assert matched_bank["topic"] == "Arrays & Hashing"
+
+    # Assign and start student attempt
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Vikram Coding", "email": "vikram.coding@example.com", "phone": "+91 9822224444"},
+    )
+    assert st_res.status_code == 201
+    st_id = st_res.json()["student"]["id"]
+    st_pw = st_res.json()["initial_password"]
+
+    client.post(f"/api/admin/quizzes/{quiz['id']}/assign", headers=admin_headers, json={"student_ids": [st_id]})
+    st_auth = _login(client, "vikram.coding@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+    a_id = client.get("/api/student/assignments", headers=st_headers).json()[0]["assignment_id"]
+
+    started = client.post(f"/api/student/assignments/{a_id}/start", headers=st_headers).json()
+    assert len(started["sections"]) == 3
+    q_map = {q["question_type"]: q for q in started["questions"]}
+    assert "solution" not in q_map["coding"]["payload"]
+    assert len(q_map["coding"]["payload"]["test_cases"]) == 4
+
+    # Submit 2 of 4 passed testcases on coding (5.0 / 10.0) + wrong MCQ (0/2) + right TF (2/2) = 7.0 / 14.0 (50%)
+    submit = client.post(
+        f"/api/student/attempts/{started['attempt_id']}/submit",
+        headers=st_headers,
+        json={
+            "answers": {
+                str(q_map["mcq"]["id"]): {"selected_index": 0},
+                str(q_map["true_false"]["id"]): {"answer": True},
+                str(q_map["coding"]["id"]): {
+                    "code": "class Solution { public int[] twoSum(int[] nums, int target) { return new int[]{0,1}; } }",
+                    "passed_count": 2,
+                    "total_count": 4,
+                    "test_results": [
+                        {"index": 1, "passed": True},
+                        {"index": 2, "passed": True},
+                        {"index": 3, "passed": False},
+                        {"index": 4, "passed": False},
+                    ],
+                },
+            }
+        },
+    )
+    assert submit.status_code == 200, submit.text
+    res = submit.json()
+    assert res["score"] == 7.0
+    assert res["max_score"] == 14.0
+    assert res["percentage"] == 50.0
+    assert res["passed"] is True
+
+
+def test_bulk_upload_coding_templates_xlsx_csv_docx(client):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # 1. Download .xlsx, .csv, and .docx sample templates (all include Two Sum coding question)
+    xlsx_res = client.get("/api/admin/templates/questions.xlsx", headers=admin_headers)
+    assert xlsx_res.status_code == 200
+
+    csv_res = client.get("/api/admin/templates/questions.csv", headers=admin_headers)
+    assert csv_res.status_code == 200
+
+    docx_res = client.get("/api/admin/templates/questions.docx", headers=admin_headers)
+    assert docx_res.status_code == 200
+    assert "wordprocessingml.document" in docx_res.headers["content-type"]
+
+    # 2. Upload .docx sample to Question Bank -> imports 1 coding + 1 MCQ
+    up_docx = client.post(
+        "/api/admin/question-bank/upload",
+        headers=admin_headers,
+        data={"default_subject": "Java Coding", "default_topic": "Arrays"},
+        files={
+            "file": (
+                "coding_sample.docx",
+                docx_res.content,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_docx.status_code == 201, up_docx.text
+    docx_data = up_docx.json()
+    assert docx_data["imported_count"] == 2
+    coding_item = next(i for i in docx_data["items"] if i["question_type"] == "coding")
+    assert coding_item["payload"]["title"] == "Two Sum"
+    assert coding_item["payload"]["method_definition"]["methodName"] == "twoSum"
+    assert coding_item["payload"]["method_definition"]["comparison"] == "unordered_int_array"
+    assert len(coding_item["payload"]["input_testcases"]) == 3
+    hidden_tc = next(tc for tc in coding_item["payload"]["input_testcases"] if not tc["is_sample"])
+    assert hidden_tc["input"] == {"nums": [3, 3], "target": 6}
+    assert hidden_tc["expected"] is None
+
+    # 3. Upload .xlsx sample via parse-upload (coding question is auto-saved/deduplicated in bank)
+    up_xlsx = client.post(
+        "/api/admin/questions/parse-upload",
+        headers=admin_headers,
+        data={"default_subject": "Java", "default_topic": "General", "save_to_bank": "false"},
+        files={
+            "file": (
+                "questions_sample.xlsx",
+                xlsx_res.content,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert up_xlsx.status_code == 200, up_xlsx.text
+    xlsx_parsed = up_xlsx.json()
+    assert xlsx_parsed["count"] == 5
+    xlsx_coding = next(q for q in xlsx_parsed["questions"] if q["question_type"] == "coding")
+    assert xlsx_coding["bank_item_id"] is not None
+    assert len(xlsx_coding["payload"]["input_testcases"]) == 3
+
+    # 4. Upload .csv sample via parse-upload -> parses all 5 rows including coding cleanly
+    up_csv = client.post(
+        "/api/admin/questions/parse-upload",
+        headers=admin_headers,
+        data={"default_subject": "Java", "default_topic": "General", "save_to_bank": "false"},
+        files={"file": ("questions_sample.csv", csv_res.content, "text/csv")},
+    )
+    assert up_csv.status_code == 200, up_csv.text
+    assert up_csv.json()["count"] == 5
+
+
+def test_coding_show_answer_returns_only_failing_testcases(client):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    quiz_res = client.post(
+        "/api/admin/quizzes",
+        headers=admin_headers,
+        json={
+            "title": "Coding Instant Check Quiz",
+            "duration_minutes": 30,
+            "passing_percentage": 50,
+            "max_violations": 3,
+            "show_answer": True,
+            "questions": [
+                {
+                    "question_type": "coding",
+                    "prompt": "Return sum of two integers.",
+                    "marks": 10,
+                    "payload": {
+                        "title": "Add Two",
+                        "topic": "Math",
+                        "difficulty": "Easy",
+                        "description": "Add a and b.",
+                        "method_definition": {
+                            "className": "Solution",
+                            "methodName": "add",
+                            "returnType": "int",
+                            "params": [{"name": "a", "type": "int"}, {"name": "b", "type": "int"}],
+                        },
+                        "solution": "class Solution { public int add(int a, int b) { return a + b; } }",
+                        "input_testcases": [
+                            {"label": "Sample 1", "input": {"a": 1, "b": 2}, "expected": 3, "is_sample": True},
+                            {"label": "Hidden Edge", "input": {"a": -5, "b": 2}, "expected": -3, "is_sample": False},
+                        ],
+                    },
+                }
+            ],
+        },
+    )
+    assert quiz_res.status_code == 201, quiz_res.text
+    quiz_id = quiz_res.json()["id"]
+
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Sonia Dev", "email": "sonia.dev@example.com", "phone": "+91 9844445555"},
+    )
+    assert st_res.status_code == 201
+    st_id = st_res.json()["student"]["id"]
+    st_pw = st_res.json()["initial_password"]
+
+    client.post(f"/api/admin/quizzes/{quiz_id}/assign", headers=admin_headers, json={"student_ids": [st_id]})
+    st_auth = _login(client, "sonia.dev@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+    a_id = client.get("/api/student/assignments", headers=st_headers).json()[0]["assignment_id"]
+    started = client.post(f"/api/student/assignments/{a_id}/start", headers=st_headers).json()
+    q_id = started["questions"][0]["id"]
+
+    check = client.post(
+        f"/api/student/attempts/{started['attempt_id']}/check-answer",
+        headers=st_headers,
+        json={
+            "question_id": q_id,
+            "answer": {
+                "code": "class Solution { public int add(int a, int b) { return 3; } }",
+                "passed_count": 1,
+                "total_count": 2,
+                "test_results": [
+                    {"index": 1, "label": "Sample 1", "is_sample": True, "passed": True, "status": "Passed"},
+                    {"index": 2, "label": "Hidden Edge", "is_sample": False, "passed": False, "status": "Wrong Answer"},
+                ],
+            },
+        },
+    )
+    assert check.status_code == 200, check.text
+    body = check.json()
+    assert body["is_correct"] is False
+    assert body["earned_marks"] == 5.0
+    # Must NOT return the full Java code string; returns failing_testcases instead
+    assert isinstance(body["correct_answer"], dict)
+    failing = body["correct_answer"]["failing_testcases"]
+    assert len(failing) == 1
+    assert failing[0]["label"] == "Hidden Edge"
+    assert failing[0]["is_sample"] is False
+    assert "return a + b" not in str(body["correct_answer"])
+
+
+def test_random_type_based_sections_insufficient_validation_and_qb_pagination(client):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # 1. Verify Question Bank pagination works cleanly
+    qb_page1 = client.get("/api/admin/question-bank?page=1&page_size=10", headers=admin_headers)
+    assert qb_page1.status_code == 200, qb_page1.text
+    qb_p1 = qb_page1.json()
+    assert qb_p1["page"] == 1
+    assert qb_p1["page_size"] == 10
+    assert len(qb_p1["items"]) <= 10
+    assert qb_p1["total_count"] >= len(qb_p1["items"])
+
+    pool_questions = [
+        {"question_type": "mcq", "prompt": "MCQ 1", "marks": 1, "payload": {"options": ["A", "B"], "correct_option_index": 0}},
+        {"question_type": "mcq", "prompt": "MCQ 2", "marks": 1, "payload": {"options": ["A", "B"], "correct_option_index": 1}},
+        {"question_type": "fillup", "prompt": "Fill ___", "marks": 1, "payload": {"accepted_answers": ["ans"], "case_sensitive": False}},
+        {"question_type": "true_false", "prompt": "TF 1", "marks": 1, "payload": {"correct_answer": True}},
+        {"question_type": "true_false", "prompt": "TF 2", "marks": 1, "payload": {"correct_answer": False}},
+    ]
+
+    # 2. Insufficient questions for section -> 422
+    bad_quiz = client.post(
+        "/api/admin/quizzes",
+        headers=admin_headers,
+        json={
+            "title": "Short Section Quiz",
+            "duration_minutes": 20,
+            "sections": [
+                {"id": "s1", "title": "MCQ & Fillup", "allowed_types": ["mcq", "fillup"], "questions_to_ask": 5}
+            ],
+            "questions": pool_questions,
+        },
+    )
+    assert bad_quiz.status_code == 422
+
+    # 3. Valid random type-based sections (no manual section_id on questions)
+    good_quiz = client.post(
+        "/api/admin/quizzes",
+        headers=admin_headers,
+        json={
+            "title": "Auto Sectioned Quiz",
+            "duration_minutes": 20,
+            "sections": [
+                {"id": "s1", "title": "Sec 1 (MCQ/Fillup)", "allowed_types": ["mcq", "fillup"], "questions_to_ask": 2},
+                {"id": "s2", "title": "Sec 2 (TF)", "allowed_types": ["true_false"], "questions_to_ask": 1},
+            ],
+            "questions": pool_questions,
+        },
+    )
+    assert good_quiz.status_code == 201, good_quiz.text
+    qz = good_quiz.json()
+    assert qz["effective_question_count"] == 3
+
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Kiran Rao", "email": "kiran.rao@example.com", "phone": "+91 9855556666"},
+    )
+    assert st_res.status_code == 201
+    st_id = st_res.json()["student"]["id"]
+    st_pw = st_res.json()["initial_password"]
+    client.post(f"/api/admin/quizzes/{qz['id']}/assign", headers=admin_headers, json={"student_ids": [st_id]})
+
+    st_auth = _login(client, "kiran.rao@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+    a_id = client.get("/api/student/assignments", headers=st_headers).json()[0]["assignment_id"]
+    started = client.post(f"/api/student/assignments/{a_id}/start", headers=st_headers).json()
+    assert len(started["questions"]) == 3
+    s1_qs = [q for q in started["questions"] if q["section_id"] == "s1"]
+    s2_qs = [q for q in started["questions"] if q["section_id"] == "s2"]
+    assert len(s1_qs) == 2
+    assert len(s2_qs) == 1
+    assert all(q["question_type"] in {"mcq", "fillup"} for q in s1_qs)
+    assert all(q["question_type"] == "true_false" for q in s2_qs)

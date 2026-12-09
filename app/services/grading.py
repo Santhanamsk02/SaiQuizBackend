@@ -7,20 +7,35 @@ def _normalize_text(value: str, case_sensitive: bool = False) -> str:
     return cleaned if case_sensitive else cleaned.lower()
 
 
-def build_student_question_view(question, shuffled_right: List[str] | None = None) -> Dict[str, Any]:
+def build_student_question_view(
+    question,
+    shuffled_right: List[str] | None = None,
+    section_id_override: str | None = None,
+    include_instant_key: bool = False,
+) -> Dict[str, Any]:
     """Return a sanitized question dictionary without leaking correct answers."""
     q_type = question.question_type
     payload = question.payload or {}
     view_payload: Dict[str, Any] = {}
+    instant_key: Any = None
 
     if q_type == "mcq":
         view_payload = {
             "options": payload.get("options", []),
         }
+        if include_instant_key:
+            instant_key = {
+                "correct_option_index": payload.get("correct_option_index"),
+            }
     elif q_type == "fillup":
         view_payload = {
             "case_sensitive": bool(payload.get("case_sensitive", False)),
         }
+        if include_instant_key:
+            instant_key = {
+                "accepted_answers": payload.get("accepted_answers", []),
+                "case_sensitive": bool(payload.get("case_sensitive", False)),
+            }
     elif q_type == "match":
         pairs = payload.get("pairs", [])
         left_items = [{"index": idx, "text": pair["left"]} for idx, pair in enumerate(pairs)]
@@ -33,17 +48,52 @@ def build_student_question_view(question, shuffled_right: List[str] | None = Non
             "left_items": left_items,
             "right_options": right_options,
         }
+        if include_instant_key:
+            instant_key = {
+                "pairs": {str(idx): pair.get("right") for idx, pair in enumerate(pairs)},
+            }
     elif q_type == "true_false":
         view_payload = {}
+        if include_instant_key:
+            instant_key = {
+                "correct_answer": bool(payload.get("correct_answer")),
+            }
+    elif q_type == "coding":
+        raw_inputs = payload.get("input_testcases", [])
+        sanitized_tests = [
+            {
+                "label": tc.get("label") or f"Test Case {idx + 1}",
+                "input": tc.get("input") or {},
+                "expected": tc.get("expected"),
+                "is_sample": bool(tc.get("is_sample", idx < 2)),
+            }
+            for idx, tc in enumerate(raw_inputs)
+        ]
+        view_payload = {
+            "title": payload.get("title") or question.prompt,
+            "description": payload.get("description") or question.prompt,
+            "topic": payload.get("topic") or "Java Coding",
+            "difficulty": payload.get("difficulty") or "Medium",
+            "hint": payload.get("hint") or "",
+            "constraints": payload.get("constraints") or [],
+            "example_testcases": payload.get("example_testcases") or [],
+            "method_definition": payload.get("method_definition") or {},
+            "test_cases": sanitized_tests,
+            "reference_solution": payload.get("solution") or "",
+        }
 
-    return {
+    result: Dict[str, Any] = {
         "id": question.id,
         "order_index": question.order_index,
+        "section_id": section_id_override if section_id_override is not None else getattr(question, "section_id", None),
         "question_type": q_type,
         "prompt": question.prompt,
         "marks": question.marks,
         "payload": view_payload,
     }
+    if include_instant_key and instant_key is not None:
+        result["instant_key"] = instant_key
+    return result
 
 
 def grade_question(question, student_answer: Any) -> Dict[str, Any]:
@@ -116,6 +166,42 @@ def grade_question(question, student_answer: Any) -> Dict[str, Any]:
             if ans is expected:
                 earned_marks = max_marks
                 is_correct = True
+        else:
+            student_answer_display = None
+
+    elif q_type == "coding":
+        input_testcases = payload.get("input_testcases", [])
+        total_cases = len(input_testcases)
+        correct_answer_display = payload.get("solution", "")
+        if isinstance(student_answer, dict):
+            code = str(student_answer.get("code") or "")
+            raw_results = student_answer.get("test_results")
+            if code.strip() and total_cases > 0:
+                if isinstance(raw_results, list) and len(raw_results) == total_cases:
+                    passed_count = sum(1 for r in raw_results if isinstance(r, dict) and r.get("passed") is True)
+                else:
+                    try:
+                        passed_count = int(student_answer.get("passed_count") or 0)
+                    except (TypeError, ValueError):
+                        passed_count = 0
+                passed_count = max(0, min(passed_count, total_cases))
+                earned_marks = round((passed_count / total_cases) * max_marks, 2)
+                is_correct = passed_count == total_cases
+                student_answer_display = {
+                    "code": code,
+                    "passed_count": passed_count,
+                    "total_count": total_cases,
+                    "overall_status": student_answer.get("overall_status") or ("ACCEPTED" if is_correct else "ATTEMPTED"),
+                }
+            elif code.strip():
+                student_answer_display = {
+                    "code": code,
+                    "passed_count": 0,
+                    "total_count": total_cases,
+                    "overall_status": student_answer.get("overall_status") or "NOT_RUN",
+                }
+            else:
+                student_answer_display = None
         else:
             student_answer_display = None
 

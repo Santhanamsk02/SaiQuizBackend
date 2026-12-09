@@ -65,6 +65,7 @@ class StartAttemptResponse(BaseModel):
     started_at: datetime
     expires_at: datetime
     remaining_seconds: int
+    sections: List[Dict[str, Any]] = Field(default_factory=list)
     questions: List[Dict[str, Any]]
     draft_answers: Dict[str, Any]
     revealed_answers: Dict[str, Any] = Field(default_factory=dict)
@@ -77,6 +78,7 @@ class SaveDraftAnswerRequest(BaseModel):
 class CheckAnswerRequest(BaseModel):
     question_id: int
     answer: Any
+    partial: bool = False
 
 
 class CheckAnswerResponse(BaseModel):
@@ -89,6 +91,7 @@ class CheckAnswerResponse(BaseModel):
     correct_option_index: Optional[int] = None
     locked: bool = True
     already_locked: bool = False
+    partial: bool = False
 
 
 class RecordViolationRequest(BaseModel):
