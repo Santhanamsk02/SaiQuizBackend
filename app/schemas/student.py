@@ -89,6 +89,7 @@ class CheckAnswerResponse(BaseModel):
     student_answer: Any
     correct_answer: Any
     correct_option_index: Optional[int] = None
+    explanation: Optional[str] = None
     locked: bool = True
     already_locked: bool = False
     partial: bool = False
@@ -290,3 +291,66 @@ class StudentProfileResponse(BaseModel):
     recent_solved: List[CodingPracticeQuestionSummaryOut]
     recent_attempted: List[CodingPracticeQuestionSummaryOut]
     recent_quizzes: List[StudentAllResultsAttemptOut]
+
+
+class McqPracticeCheckRequest(BaseModel):
+    answer: Any = None
+
+
+class McqPracticeCheckResponse(BaseModel):
+    bank_item_id: int
+    status: str
+    is_correct: bool
+    earned_marks: float
+    max_marks: float
+    student_answer: Any = None
+    correct_answer: Any = None
+    correct_option_index: Optional[int] = None
+    explanation: Optional[str] = None
+    last_answer: Any = None
+    attempts_count: int = 0
+    solved_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class McqPracticeStatusRequest(BaseModel):
+    status: Literal["unanswered", "attempted", "solved", "revisit"]
+
+
+class McqPracticeQuestionOut(BaseModel):
+    id: int
+    subject: str
+    topic: str
+    question_type: str
+    prompt: str
+    marks: float
+    payload: Dict[str, Any]
+    status: str = "unanswered"
+    is_correct: bool = False
+    earned_marks: float = 0.0
+    attempts_count: int = 0
+    last_answer: Any = None
+    last_check: Optional[McqPracticeCheckResponse] = None
+    solved_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class McqPracticeSubjectStatsOut(BaseModel):
+    subject: str
+    total: int
+    solved: int
+    revisit: int = 0
+    attempted: int
+    unanswered: int
+    topics: List[str] = []
+
+
+class McqPracticeListResponse(BaseModel):
+    total_count: int = 0
+    page: Optional[int] = None
+    page_size: Optional[int] = None
+    total_pages: Optional[int] = None
+    summary: Dict[str, Any]
+    subjects: List[McqPracticeSubjectStatsOut]
+    available_filters: Dict[str, Any]
+    questions: List[McqPracticeQuestionOut]

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import random
 from typing import Dict, List, Optional, Set
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import require_student
@@ -11,6 +11,7 @@ from app.core.security import hash_password, verify_password
 from app.db.session import get_db
 from app.models.entities import (
     CodingPracticeProgress,
+    ObjectivePracticeProgress,
     Question,
     QuestionBankItem,
     Quiz,
@@ -30,6 +31,12 @@ from app.schemas.student import (
     CodingPracticeStatusRequest,
     CodingPracticeSubmitRequest,
     CodingPracticeTopicStatsOut,
+    McqPracticeCheckRequest,
+    McqPracticeCheckResponse,
+    McqPracticeListResponse,
+    McqPracticeQuestionOut,
+    McqPracticeStatusRequest,
+    McqPracticeSubjectStatsOut,
     RecordViolationRequest,
     RecordViolationResponse,
     SaveDraftAnswerRequest,
@@ -722,6 +729,7 @@ def check_and_lock_answer(
         "student_answer": graded["student_answer"],
         "correct_answer": correct_answer_value,
         "correct_option_index": correct_opt_idx,
+        "explanation": graded.get("explanation"),
         "partial": is_partial,
     }
 
@@ -1482,6 +1490,15 @@ def get_my_profile(
         dt = _ensure_utc(att.submitted_at) or _ensure_utc(att.started_at)
         if dt is not None:
             daily_counts[dt.date().isoformat()] += 1
+    obj_progress_rows = (
+        db.query(ObjectivePracticeProgress)
+        .filter(ObjectivePracticeProgress.student_id == student.id)
+        .all()
+    )
+    for oprog in obj_progress_rows:
+        dt = _ensure_utc(oprog.solved_at) or _ensure_utc(oprog.updated_at) or _ensure_utc(oprog.created_at)
+        if dt is not None:
+            daily_counts[dt.date().isoformat()] += max(1, oprog.attempts_count or 1)
 
     today = datetime.now(timezone.utc).date()
     start_day = today - timedelta(days=364)
@@ -1624,3 +1641,352 @@ def get_my_attempt_result(
         submitted_at=_ensure_utc(attempt.submitted_at),
         graded_details=attempt.graded_details or [],
     )
+
+
+OBJECTIVE_PRACTICE_TYPES = ("mcq", "fillup", "match", "true_false")
+
+
+def _build_mcq_check_response(
+    item: QuestionBankItem,
+    prog: ObjectivePracticeProgress,
+    graded: Optional[Dict] = None,
+) -> McqPracticeCheckResponse:
+    result = graded if graded is not None else grade_question(item, prog.last_answer)
+    correct_opt_idx = (
+        (item.payload or {}).get("correct_option_index")
+        if item.question_type == "mcq"
+        else None
+    )
+    return McqPracticeCheckResponse(
+        bank_item_id=item.id,
+        status=prog.status,
+        is_correct=bool(result["is_correct"]),
+        earned_marks=float(result["earned_marks"]),
+        max_marks=float(result["max_marks"]),
+        student_answer=result["student_answer"],
+        correct_answer=result["correct_answer"],
+        correct_option_index=correct_opt_idx,
+        explanation=result.get("explanation"),
+        last_answer=prog.last_answer,
+        attempts_count=prog.attempts_count or 0,
+        solved_at=_ensure_utc(prog.solved_at),
+        updated_at=_ensure_utc(prog.updated_at),
+    )
+
+
+def _objective_question_view(student_id: int, item: QuestionBankItem) -> Dict:
+    shuffled_right = None
+    if item.question_type == "match":
+        pairs = (item.payload or {}).get("pairs", [])
+        shuffled_right = [pair.get("right", "") for pair in pairs]
+        rng = random.Random(f"{student_id}:{item.id}")
+        rng.shuffle(shuffled_right)
+    view = build_student_question_view(item, shuffled_right=shuffled_right)
+    return view.get("payload") or {}
+
+
+@router.get("/mcq-practice/questions", response_model=McqPracticeListResponse)
+def list_mcq_practice_questions(
+    question_type: Optional[str] = None,
+    subject: Optional[str] = None,
+    topic: Optional[str] = None,
+    status_filter: Optional[str] = None,
+    search: Optional[str] = None,
+    page: Optional[int] = Query(default=None, ge=1),
+    page_size: int = Query(default=25, ge=1, le=500),
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    bank_items = (
+        db.query(QuestionBankItem)
+        .filter(
+            QuestionBankItem.question_type.in_(OBJECTIVE_PRACTICE_TYPES),
+            QuestionBankItem.is_practice == True,  # noqa: E712
+        )
+        .order_by(QuestionBankItem.id.asc())
+        .all()
+    )
+    progress_rows = (
+        db.query(ObjectivePracticeProgress)
+        .filter(ObjectivePracticeProgress.student_id == student.id)
+        .all()
+    )
+    prog_by_item = {row.bank_item_id: row for row in progress_rows}
+
+    summary: Dict[str, object] = {
+        "total": 0,
+        "solved": 0,
+        "revisit": 0,
+        "attempted": 0,
+        "unanswered": 0,
+        "by_type": {
+            qtype: {"total": 0, "solved": 0, "revisit": 0, "attempted": 0, "unanswered": 0}
+            for qtype in OBJECTIVE_PRACTICE_TYPES
+        },
+    }
+    subject_acc: Dict[str, Dict] = {}
+    all_subjects: Set[str] = set()
+    all_topics: Set[str] = set()
+    topics_by_subject: Dict[str, Set[str]] = defaultdict(set)
+    all_rows: List[McqPracticeQuestionOut] = []
+
+    for item in bank_items:
+        q_type = item.question_type
+        subj_name = (item.subject or "General").strip() or "General"
+        topic_name = (item.topic or "General").strip() or "General"
+        prog = prog_by_item.get(item.id)
+        st = prog.status if prog else "unanswered"
+
+        all_subjects.add(subj_name)
+        all_topics.add(topic_name)
+        topics_by_subject[subj_name].add(topic_name)
+
+        summary["total"] = int(summary["total"]) + 1
+        summary[st if st in ("solved", "revisit", "attempted") else "unanswered"] = (
+            int(summary[st if st in ("solved", "revisit", "attempted") else "unanswered"]) + 1
+        )
+        type_bucket = summary["by_type"][q_type]  # type: ignore[index]
+        type_bucket["total"] += 1
+        type_bucket[st if st in ("solved", "revisit", "attempted") else "unanswered"] += 1
+
+        if subj_name not in subject_acc:
+            subject_acc[subj_name] = {
+                "subject": subj_name,
+                "total": 0,
+                "solved": 0,
+                "revisit": 0,
+                "attempted": 0,
+                "unanswered": 0,
+                "topics": set(),
+            }
+        s_stat = subject_acc[subj_name]
+        s_stat["total"] += 1
+        s_stat["topics"].add(topic_name)
+        s_stat[st if st in ("solved", "revisit", "attempted") else "unanswered"] += 1
+
+        last_check = None
+        if prog and prog.last_answer is not None and st != "unanswered":
+            last_check = _build_mcq_check_response(item, prog)
+
+        all_rows.append(
+            McqPracticeQuestionOut(
+                id=item.id,
+                subject=subj_name,
+                topic=topic_name,
+                question_type=q_type,
+                prompt=item.prompt,
+                marks=float(item.marks),
+                payload=_objective_question_view(student.id, item),
+                status=st,
+                is_correct=bool(prog.is_correct) if prog else False,
+                earned_marks=float(prog.earned_marks or 0.0) if prog else 0.0,
+                attempts_count=(prog.attempts_count or 0) if prog else 0,
+                last_answer=prog.last_answer if (prog and st != "unanswered") else None,
+                last_check=last_check,
+                solved_at=_ensure_utc(prog.solved_at) if prog else None,
+                updated_at=_ensure_utc(prog.updated_at) if prog else None,
+            )
+        )
+
+    type_filter = (question_type or "").strip().lower()
+    subj_filter = (subject or "").strip().lower()
+    topic_filter = (topic or "").strip().lower()
+    st_filter = (status_filter or "").strip().lower()
+    search_q = (search or "").strip().lower()
+
+    filtered_rows = []
+    for row in all_rows:
+        if type_filter and type_filter != "all" and row.question_type.lower() != type_filter:
+            continue
+        if subj_filter and subj_filter != "all" and row.subject.lower() != subj_filter:
+            continue
+        if topic_filter and topic_filter != "all" and row.topic.lower() != topic_filter:
+            continue
+        if st_filter and st_filter != "all" and row.status.lower() != st_filter:
+            continue
+        if search_q and not (
+            search_q in row.prompt.lower()
+            or search_q in row.subject.lower()
+            or search_q in row.topic.lower()
+            or search_q in row.question_type.lower()
+        ):
+            continue
+        filtered_rows.append(row)
+
+    total_count = len(filtered_rows)
+    total_pages = None
+    resp_page = None
+    if page is not None:
+        total_pages = max(1, (total_count + page_size - 1) // page_size)
+        safe_page = min(page, total_pages)
+        start_idx = (safe_page - 1) * page_size
+        paged_rows = filtered_rows[start_idx : start_idx + page_size]
+        resp_page = safe_page
+    else:
+        paged_rows = filtered_rows
+
+    subjects_out = [
+        McqPracticeSubjectStatsOut(
+            **{k: v for k, v in data.items() if k != "topics"},
+            topics=sorted(data["topics"]),
+        )
+        for data in sorted(subject_acc.values(), key=lambda x: x["subject"].lower())
+    ]
+
+    return McqPracticeListResponse(
+        total_count=total_count,
+        page=resp_page,
+        page_size=page_size if resp_page is not None else None,
+        total_pages=total_pages,
+        summary=summary,
+        subjects=subjects_out,
+        available_filters={
+            "question_types": list(OBJECTIVE_PRACTICE_TYPES),
+            "subjects": sorted(all_subjects),
+            "topics": sorted(all_topics),
+            "topics_by_subject": {k: sorted(v) for k, v in sorted(topics_by_subject.items())},
+        },
+        questions=paged_rows,
+    )
+
+
+@router.post("/mcq-practice/questions/{bank_item_id}/check", response_model=McqPracticeCheckResponse)
+def check_mcq_practice_question(
+    bank_item_id: int,
+    payload: McqPracticeCheckRequest,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    item = (
+        db.query(QuestionBankItem)
+        .filter(
+            QuestionBankItem.id == bank_item_id,
+            QuestionBankItem.question_type.in_(OBJECTIVE_PRACTICE_TYPES),
+            QuestionBankItem.is_practice == True,  # noqa: E712
+        )
+        .first()
+    )
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Practice question not found.")
+
+    graded = grade_question(item, payload.answer)
+    if graded["student_answer"] is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide an answer before checking.",
+        )
+
+    prog = (
+        db.query(ObjectivePracticeProgress)
+        .filter(
+            ObjectivePracticeProgress.student_id == student.id,
+            ObjectivePracticeProgress.bank_item_id == bank_item_id,
+        )
+        .first()
+    )
+    now = datetime.now(timezone.utc)
+    is_correct = bool(graded["is_correct"])
+    earned_marks = float(graded["earned_marks"])
+
+    if prog is None:
+        prog = ObjectivePracticeProgress(
+            student_id=student.id,
+            bank_item_id=bank_item_id,
+            status="solved" if is_correct else "attempted",
+            last_answer=payload.answer,
+            is_correct=is_correct,
+            earned_marks=earned_marks,
+            attempts_count=1,
+            solved_at=now if is_correct else None,
+        )
+        db.add(prog)
+    else:
+        prog.last_answer = payload.answer
+        prog.is_correct = is_correct
+        prog.earned_marks = earned_marks
+        prog.attempts_count = (prog.attempts_count or 0) + 1
+        # Keep Revisit sticky so students can re-practice flagged questions repeatedly
+        if prog.status != "revisit":
+            prog.status = "solved" if is_correct else "attempted"
+        if is_correct and prog.solved_at is None:
+            prog.solved_at = now
+
+    db.commit()
+    db.refresh(prog)
+    return _build_mcq_check_response(item, prog, graded=graded)
+
+
+@router.patch("/mcq-practice/questions/{bank_item_id}/status", response_model=McqPracticeCheckResponse)
+def update_mcq_practice_status(
+    bank_item_id: int,
+    payload: McqPracticeStatusRequest,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    item = (
+        db.query(QuestionBankItem)
+        .filter(
+            QuestionBankItem.id == bank_item_id,
+            QuestionBankItem.question_type.in_(OBJECTIVE_PRACTICE_TYPES),
+            QuestionBankItem.is_practice == True,  # noqa: E712
+        )
+        .first()
+    )
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Practice question not found.")
+
+    prog = (
+        db.query(ObjectivePracticeProgress)
+        .filter(
+            ObjectivePracticeProgress.student_id == student.id,
+            ObjectivePracticeProgress.bank_item_id == bank_item_id,
+        )
+        .first()
+    )
+    now = datetime.now(timezone.utc)
+
+    if prog is None:
+        if payload.status == "unanswered":
+            return McqPracticeCheckResponse(
+                bank_item_id=item.id,
+                status="unanswered",
+                is_correct=False,
+                earned_marks=0.0,
+                max_marks=float(item.marks),
+                attempts_count=0,
+            )
+        prog = ObjectivePracticeProgress(
+            student_id=student.id,
+            bank_item_id=bank_item_id,
+            status=payload.status,
+            is_correct=payload.status == "solved",
+            earned_marks=float(item.marks) if payload.status == "solved" else 0.0,
+            attempts_count=0,
+            solved_at=now if payload.status == "solved" else None,
+        )
+        db.add(prog)
+    else:
+        prog.status = payload.status
+        if payload.status == "unanswered":
+            prog.last_answer = None
+            prog.is_correct = False
+            prog.earned_marks = 0.0
+            prog.solved_at = None
+        elif payload.status == "solved" and prog.solved_at is None:
+            prog.solved_at = now
+
+    db.commit()
+    db.refresh(prog)
+    if prog.status == "unanswered":
+        return McqPracticeCheckResponse(
+            bank_item_id=item.id,
+            status="unanswered",
+            is_correct=False,
+            earned_marks=0.0,
+            max_marks=float(item.marks),
+            last_answer=None,
+            attempts_count=prog.attempts_count or 0,
+            solved_at=None,
+            updated_at=_ensure_utc(prog.updated_at),
+        )
+    return _build_mcq_check_response(item, prog)

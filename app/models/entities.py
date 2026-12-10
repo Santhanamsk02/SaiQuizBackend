@@ -57,6 +57,7 @@ class QuestionBankItem(Base):
     question_type = Column(String(20), nullable=False, index=True)  # "mcq" | "fillup" | "match" | "true_false"
     prompt = Column(Text, nullable=False)
     marks = Column(Float, nullable=False, default=1.0)
+    is_practice = Column(Boolean, nullable=False, default=True, index=True)
     payload = Column(JSON, nullable=False)
     created_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
@@ -212,6 +213,28 @@ class CodingPracticeProgress(Base):
     attempts_count = Column(Integer, nullable=False, default=0)
     last_elapsed_seconds = Column(Integer, nullable=False, default=0)
     best_elapsed_seconds = Column(Integer, nullable=True)
+    solved_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+    bank_item = relationship("QuestionBankItem")
+
+
+class ObjectivePracticeProgress(Base):
+    __tablename__ = "objective_practice_progress"
+    __table_args__ = (
+        UniqueConstraint("student_id", "bank_item_id", name="uq_student_objective_practice_bank_item"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    bank_item_id = Column(Integer, ForeignKey("question_bank.id", ondelete="CASCADE"), nullable=False, index=True)
+    status = Column(String(20), nullable=False, default="unanswered")  # "unanswered" | "attempted" | "solved" | "revisit"
+    last_answer = Column(JSON, nullable=True)
+    is_correct = Column(Boolean, nullable=False, default=False)
+    earned_marks = Column(Float, nullable=False, default=0.0)
+    attempts_count = Column(Integer, nullable=False, default=0)
     solved_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)

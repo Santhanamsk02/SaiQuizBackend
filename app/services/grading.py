@@ -26,6 +26,7 @@ def build_student_question_view(
         if include_instant_key:
             instant_key = {
                 "correct_option_index": payload.get("correct_option_index"),
+                "explanation": str(payload.get("explanation") or "").strip() or None,
             }
     elif q_type == "fillup":
         view_payload = {
@@ -35,6 +36,7 @@ def build_student_question_view(
             instant_key = {
                 "accepted_answers": payload.get("accepted_answers", []),
                 "case_sensitive": bool(payload.get("case_sensitive", False)),
+                "explanation": str(payload.get("explanation") or "").strip() or None,
             }
     elif q_type == "match":
         pairs = payload.get("pairs", [])
@@ -51,12 +53,14 @@ def build_student_question_view(
         if include_instant_key:
             instant_key = {
                 "pairs": {str(idx): pair.get("right") for idx, pair in enumerate(pairs)},
+                "explanation": str(payload.get("explanation") or "").strip() or None,
             }
     elif q_type == "true_false":
         view_payload = {}
         if include_instant_key:
             instant_key = {
                 "correct_answer": bool(payload.get("correct_answer")),
+                "explanation": str(payload.get("explanation") or "").strip() or None,
             }
     elif q_type == "coding":
         raw_inputs = payload.get("input_testcases", [])
@@ -205,6 +209,8 @@ def grade_question(question, student_answer: Any) -> Dict[str, Any]:
         else:
             student_answer_display = None
 
+    explanation = str(payload.get("explanation") or "").strip() or None
+
     return {
         "question_id": question.id,
         "question_type": q_type,
@@ -214,6 +220,7 @@ def grade_question(question, student_answer: Any) -> Dict[str, Any]:
         "is_correct": is_correct,
         "student_answer": student_answer_display,
         "correct_answer": correct_answer_display,
+        "explanation": explanation,
     }
 
 

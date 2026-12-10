@@ -9,18 +9,30 @@ from sqlalchemy.orm import Session, selectinload
 from app.api.deps import require_admin
 from app.core.security import generate_temp_password, hash_password
 from app.db.session import get_db
-from app.models.entities import Question, QuestionBankItem, Quiz, QuizAssignment, QuizAttempt, User
+from app.models.entities import (
+    CodingPracticeProgress,
+    ObjectivePracticeProgress,
+    Question,
+    QuestionBankItem,
+    Quiz,
+    QuizAssignment,
+    QuizAttempt,
+    User,
+)
 from app.schemas.admin import (
     AssignQuizRequest,
     AssignQuizResponse,
     AssignmentOut,
     AttemptDetailOut,
     AttemptResultRow,
+    BulkDeleteBankRequest,
+    BulkDeleteBankResponse,
     BulkUploadBankResponse,
     ParseUploadQuestionsResponse,
     ParsedQuestionPreview,
     QuestionBankItemCreate,
     QuestionBankItemOut,
+    QuestionBankItemUpdate,
     QuestionBankListResponse,
     QuestionBankSubjectGroup,
     QuestionBankTopicGroup,
@@ -48,6 +60,8 @@ from app.services.sections import (
     compute_sections_effective_count,
     validate_sections_capacity,
 )
+
+from app.schemas.admin import validate_and_normalize_question_payload
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -346,6 +360,7 @@ def list_question_bank(
     subject: Optional[str] = Query(default=None),
     topic: Optional[str] = Query(default=None),
     question_type: Optional[str] = Query(default=None),
+    is_practice: Optional[bool] = Query(default=None),
     search: Optional[str] = Query(default=None),
     page: Optional[int] = Query(default=None, ge=1),
     page_size: int = Query(default=50, ge=10, le=1000),
@@ -363,6 +378,8 @@ def list_question_bank(
         query = query.filter(func.lower(QuestionBankItem.topic) == topic.strip().lower())
     if question_type and question_type.strip():
         query = query.filter(QuestionBankItem.question_type == question_type.strip())
+    if is_practice is not None:
+        query = query.filter(QuestionBankItem.is_practice == is_practice)
     if search and search.strip():
         term = f"%{search.strip().lower()}%"
         query = query.filter(
@@ -397,6 +414,7 @@ def list_question_bank(
             question_type=item.question_type,
             prompt=item.prompt,
             marks=item.marks,
+            is_practice=bool(item.is_practice),
             payload=item.payload,
             created_at=_ensure_utc(item.created_at),
         )
@@ -450,6 +468,7 @@ def create_bank_item(
         question_type=payload.question_type,
         prompt=payload.prompt,
         marks=payload.marks,
+        is_practice=bool(payload.is_practice),
         payload=payload.payload,
         created_by_id=admin.id,
     )
@@ -463,9 +482,116 @@ def create_bank_item(
         question_type=item.question_type,
         prompt=item.prompt,
         marks=item.marks,
+        is_practice=bool(item.is_practice),
         payload=item.payload,
         created_at=_ensure_utc(item.created_at),
     )
+
+
+@router.get("/question-bank/{item_id}", response_model=QuestionBankItemOut)
+def get_bank_item(
+    item_id: int,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    item = db.get(QuestionBankItem, item_id)
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question bank item not found.")
+    return QuestionBankItemOut(
+        id=item.id,
+        subject=item.subject,
+        topic=item.topic,
+        question_type=item.question_type,
+        prompt=item.prompt,
+        marks=item.marks,
+        is_practice=bool(item.is_practice),
+        payload=item.payload,
+        created_at=_ensure_utc(item.created_at),
+    )
+
+
+@router.patch("/question-bank/{item_id}", response_model=QuestionBankItemOut)
+def update_bank_item(
+    item_id: int,
+    payload: QuestionBankItemUpdate,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    item = db.get(QuestionBankItem, item_id)
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question bank item not found.")
+
+    if payload.subject is not None:
+        item.subject = payload.subject
+    if payload.topic is not None:
+        item.topic = payload.topic
+    if payload.prompt is not None:
+        item.prompt = payload.prompt
+    if payload.marks is not None:
+        item.marks = payload.marks
+    if payload.is_practice is not None:
+        item.is_practice = bool(payload.is_practice)
+
+    target_type = payload.question_type if payload.question_type is not None else item.question_type
+    if payload.payload is not None or payload.question_type is not None:
+        raw_payload = dict(payload.payload if payload.payload is not None else (item.payload or {}))
+        if payload.explanation is not None:
+            raw_payload["explanation"] = payload.explanation.strip()
+        try:
+            normalized = validate_and_normalize_question_payload(target_type, raw_payload)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        item.question_type = target_type
+        item.payload = normalized
+    elif payload.explanation is not None:
+        updated_payload = dict(item.payload or {})
+        updated_payload["explanation"] = payload.explanation.strip()
+        item.payload = updated_payload
+
+    db.commit()
+    db.refresh(item)
+    return QuestionBankItemOut(
+        id=item.id,
+        subject=item.subject,
+        topic=item.topic,
+        question_type=item.question_type,
+        prompt=item.prompt,
+        marks=item.marks,
+        is_practice=bool(item.is_practice),
+        payload=item.payload,
+        created_at=_ensure_utc(item.created_at),
+    )
+
+
+@router.post("/question-bank/bulk-delete", response_model=BulkDeleteBankResponse)
+def bulk_delete_bank_items(
+    payload: BulkDeleteBankRequest,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    ids = sorted({int(item_id) for item_id in payload.item_ids if int(item_id) > 0})
+    if not ids:
+        return BulkDeleteBankResponse(deleted_count=0)
+
+    db.query(Question).filter(Question.bank_item_id.in_(ids)).update(
+        {"bank_item_id": None}, synchronize_session=False
+    )
+    db.query(CodingPracticeProgress).filter(
+        CodingPracticeProgress.bank_item_id.in_(ids)
+    ).delete(synchronize_session=False)
+    db.query(ObjectivePracticeProgress).filter(
+        ObjectivePracticeProgress.bank_item_id.in_(ids)
+    ).delete(synchronize_session=False)
+    deleted_count = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.id.in_(ids))
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return BulkDeleteBankResponse(deleted_count=int(deleted_count or 0))
 
 
 @router.post("/question-bank/upload", response_model=BulkUploadBankResponse, status_code=status.HTTP_201_CREATED)
@@ -473,6 +599,7 @@ async def upload_questions_to_bank(
     file: UploadFile = File(...),
     default_subject: str = Form("General"),
     default_topic: str = Form("General"),
+    default_is_practice: bool = Form(True),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
@@ -482,6 +609,7 @@ async def upload_questions_to_bank(
         filename=file.filename or "",
         default_subject=default_subject.strip() or "General",
         default_topic=default_topic.strip() or "General",
+        default_is_practice=bool(default_is_practice),
     )
     if errors:
         raise HTTPException(
@@ -497,6 +625,7 @@ async def upload_questions_to_bank(
             question_type=row["question_type"],
             prompt=row["prompt"],
             marks=row["marks"],
+            is_practice=bool(row.get("is_practice", True)),
             payload=row["payload"],
             created_by_id=admin.id,
         )
@@ -517,6 +646,7 @@ async def upload_questions_to_bank(
                 question_type=item.question_type,
                 prompt=item.prompt,
                 marks=item.marks,
+                is_practice=bool(item.is_practice),
                 payload=item.payload,
                 created_at=_ensure_utc(item.created_at),
             )
@@ -545,6 +675,7 @@ async def parse_upload_questions_for_quiz(
     default_topic: str = Form("General"),
     save_to_bank: bool = Form(False),
     auto_save_coding: bool = Form(True),
+    default_is_practice: bool = Form(True),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
@@ -554,6 +685,7 @@ async def parse_upload_questions_for_quiz(
         filename=file.filename or "",
         default_subject=default_subject.strip() or "General",
         default_topic=default_topic.strip() or "General",
+        default_is_practice=bool(default_is_practice),
     )
     if errors:
         raise HTTPException(
@@ -597,6 +729,7 @@ async def parse_upload_questions_for_quiz(
                     question_type=row["question_type"],
                     prompt=row["prompt"],
                     marks=row["marks"],
+                    is_practice=bool(row.get("is_practice", True)),
                     payload=row["payload"],
                     created_by_id=admin.id,
                 )

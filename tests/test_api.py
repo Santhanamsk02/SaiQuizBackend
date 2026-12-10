@@ -752,6 +752,10 @@ def test_bulk_upload_coding_templates_xlsx_csv_docx(client):
     hidden_tc = next(tc for tc in coding_item["payload"]["input_testcases"] if not tc["is_sample"])
     assert hidden_tc["input"] == {"nums": [3, 3], "target": 6}
     assert hidden_tc["expected"] is None
+    assert (
+        coding_item["payload"]["example_testcases"][0]["image"]
+        == "https://example.com/two-sum-example.png"
+    )
 
     # 3. Upload .xlsx sample via parse-upload (coding question is auto-saved/deduplicated in bank)
     up_xlsx = client.post(
@@ -1378,3 +1382,749 @@ def test_student_coding_practice_module(client: TestClient):
     assert reset_data["best_passed_count"] == 0
     assert reset_data["best_elapsed_seconds"] is None
     assert reset_data["solved_at"] is None
+
+
+def test_student_mcq_practice_module(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Meera Nair", "email": "meera.nair@example.com", "phone": "+91 9811122233"},
+    )
+    assert st_res.status_code == 201
+    st_pw = st_res.json()["initial_password"]
+
+    bank_items = [
+        {
+            "subject": "DBMS",
+            "topic": "Normalization",
+            "question_type": "mcq",
+            "prompt": "Which normal form eliminates transitive dependency?",
+            "marks": 2,
+            "payload": {
+                "options": ["1NF", "2NF", "3NF", "UNF"],
+                "correct_option_index": 2,
+            },
+        },
+        {
+            "subject": "DBMS",
+            "topic": "SQL Basics",
+            "question_type": "fillup",
+            "prompt": "Keyword used to remove duplicate rows in SQL SELECT:",
+            "marks": 1,
+            "payload": {
+                "accepted_answers": ["DISTINCT"],
+                "case_sensitive": False,
+            },
+        },
+        {
+            "subject": "Operating Systems",
+            "topic": "Scheduling",
+            "question_type": "match",
+            "prompt": "Match scheduling algorithm with characteristic",
+            "marks": 4,
+            "payload": {
+                "pairs": [
+                    {"left": "Round Robin", "right": "Time Quantum"},
+                    {"left": "SJF", "right": "Shortest Burst"},
+                ],
+            },
+        },
+        {
+            "subject": "Operating Systems",
+            "topic": "Deadlock",
+            "question_type": "true_false",
+            "prompt": "Circular wait is one of the four Coffman conditions for deadlock.",
+            "marks": 1,
+            "payload": {
+                "correct_answer": True,
+            },
+        },
+    ]
+
+    item_ids = {}
+    for body in bank_items:
+        r = client.post("/api/admin/question-bank", headers=admin_headers, json=body)
+        assert r.status_code == 201, r.text
+        item_ids[body["question_type"]] = r.json()["id"]
+
+    st_auth = _login(client, "meera.nair@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+
+    # Verify list + filters by question_type, subject, and topic
+    all_res = client.get("/api/student/mcq-practice/questions", headers=st_headers)
+    assert all_res.status_code == 200, all_res.text
+    all_data = all_res.json()
+    assert all_data["summary"]["total"] >= 4
+    assert "DBMS" in all_data["available_filters"]["subjects"]
+    assert "Normalization" in all_data["available_filters"]["topics_by_subject"]["DBMS"]
+
+    mcq_filtered = client.get(
+        "/api/student/mcq-practice/questions?question_type=mcq&subject=DBMS&topic=Normalization",
+        headers=st_headers,
+    )
+    assert mcq_filtered.status_code == 200
+    mcq_rows = mcq_filtered.json()["questions"]
+    assert any(q["id"] == item_ids["mcq"] for q in mcq_rows)
+    assert all(q["question_type"] == "mcq" and q["subject"] == "DBMS" for q in mcq_rows)
+    # Must not leak answer keys in question list payload
+    mcq_item = next(q for q in mcq_rows if q["id"] == item_ids["mcq"])
+    assert "correct_option_index" not in mcq_item["payload"]
+
+    # Wrong MCQ selection -> status becomes "attempted"
+    wrong_res = client.post(
+        f"/api/student/mcq-practice/questions/{item_ids['mcq']}/check",
+        headers=st_headers,
+        json={"answer": {"selected_index": 0}},
+    )
+    assert wrong_res.status_code == 200, wrong_res.text
+    wrong_data = wrong_res.json()
+    assert wrong_data["is_correct"] is False
+    assert wrong_data["status"] == "attempted"
+    assert wrong_data["correct_option_index"] == 2
+
+    # Correct MCQ selection -> status becomes "solved"
+    right_res = client.post(
+        f"/api/student/mcq-practice/questions/{item_ids['mcq']}/check",
+        headers=st_headers,
+        json={"answer": {"selected_index": 2}},
+    )
+    assert right_res.status_code == 200
+    assert right_res.json()["is_correct"] is True
+    assert right_res.json()["status"] == "solved"
+
+    # Check fillup, match, and true_false answers
+    fill_res = client.post(
+        f"/api/student/mcq-practice/questions/{item_ids['fillup']}/check",
+        headers=st_headers,
+        json={"answer": {"text": "distinct"}},
+    )
+    assert fill_res.status_code == 200
+    assert fill_res.json()["is_correct"] is True
+    assert fill_res.json()["status"] == "solved"
+
+    match_res = client.post(
+        f"/api/student/mcq-practice/questions/{item_ids['match']}/check",
+        headers=st_headers,
+        json={"answer": {"matches": {"0": "Time Quantum", "1": "Shortest Burst"}}},
+    )
+    assert match_res.status_code == 200
+    assert match_res.json()["is_correct"] is True
+    assert match_res.json()["earned_marks"] == 4.0
+
+    tf_res = client.post(
+        f"/api/student/mcq-practice/questions/{item_ids['true_false']}/check",
+        headers=st_headers,
+        json={"answer": {"answer": True}},
+    )
+    assert tf_res.status_code == 200
+    assert tf_res.json()["is_correct"] is True
+
+    # Flag for Revisit (purple) -> remains sticky when re-checking, then Reset to Unsolved
+    rev_res = client.patch(
+        f"/api/student/mcq-practice/questions/{item_ids['mcq']}/status",
+        headers=st_headers,
+        json={"status": "revisit"},
+    )
+    assert rev_res.status_code == 200
+    assert rev_res.json()["status"] == "revisit"
+
+    recheck_res = client.post(
+        f"/api/student/mcq-practice/questions/{item_ids['mcq']}/check",
+        headers=st_headers,
+        json={"answer": {"selected_index": 2}},
+    )
+    assert recheck_res.status_code == 200
+    assert recheck_res.json()["status"] == "revisit"
+
+    revisit_filtered = client.get(
+        "/api/student/mcq-practice/questions?status_filter=revisit",
+        headers=st_headers,
+    ).json()
+    assert any(q["id"] == item_ids["mcq"] for q in revisit_filtered["questions"])
+
+    reset_res = client.patch(
+        f"/api/student/mcq-practice/questions/{item_ids['mcq']}/status",
+        headers=st_headers,
+        json={"status": "unanswered"},
+    )
+    assert reset_res.status_code == 200
+    assert reset_res.json()["status"] == "unanswered"
+    assert reset_res.json()["last_answer"] is None
+    assert reset_res.json()["is_correct"] is False
+
+
+def test_explanation_and_is_practice_visibility(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Arjun Rao", "email": "arjun.rao@example.com", "phone": "+91 9822233344"},
+    )
+    assert st_res.status_code == 201
+    st_id = st_res.json()["student"]["id"]
+    st_pw = st_res.json()["initial_password"]
+
+    # 1. Practice MCQ with explanation + Quiz-Only MCQ (is_practice=False) with explanation
+    prac_res = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Algorithms",
+            "topic": "Sorting",
+            "question_type": "mcq",
+            "prompt": "What is the average time complexity of Merge Sort?",
+            "marks": 2,
+            "is_practice": True,
+            "payload": {
+                "options": ["O(n)", "O(n log n)", "O(n^2)", "O(log n)"],
+                "correct_option_index": 1,
+                "explanation": "Merge Sort always divides the array in half and merges in linear time.",
+            },
+        },
+    )
+    assert prac_res.status_code == 201, prac_res.text
+    prac_id = prac_res.json()["id"]
+    assert prac_res.json()["is_practice"] is True
+    assert "Merge Sort always divides" in prac_res.json()["payload"]["explanation"]
+
+    quiz_only_res = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Algorithms",
+            "topic": "Sorting",
+            "question_type": "true_false",
+            "prompt": "Quicksort worst-case time complexity is O(n^2).",
+            "marks": 1,
+            "is_practice": False,
+            "payload": {
+                "correct_answer": True,
+                "explanation": "Worst case happens when pivots are consistently extreme elements.",
+            },
+        },
+    )
+    assert quiz_only_res.status_code == 201, quiz_only_res.text
+    quiz_only_id = quiz_only_res.json()["id"]
+    assert quiz_only_res.json()["is_practice"] is False
+
+    # 2. Bulk CSV upload with explanation & is_practice columns
+    csv_body = (
+        "subject,topic,question_type,prompt,marks,option_a,option_b,option_c,option_d,correct_answer,case_sensitive,match_pairs,explanation,is_practice\n"
+        'Algorithms,Graphs,fillup,Algorithm used for shortest paths without negative weights is ___.,1,,,,,Dijkstra,false,,Uses a min-priority queue for non-negative edge weights.,true\n'
+        'Algorithms,Graphs,match,Match traversal to data structure,2,,,,,,,"BFS=Queue | DFS=Stack",BFS uses FIFO Queue while DFS uses LIFO Stack.,false\n'
+    )
+    up_res = client.post(
+        "/api/admin/question-bank/upload",
+        headers=admin_headers,
+        files={"file": ("visibility.csv", csv_body.encode("utf-8"), "text/csv")},
+        data={"default_subject": "Algorithms", "default_topic": "Graphs"},
+    )
+    assert up_res.status_code == 201, up_res.text
+    uploaded_items = up_res.json()["items"]
+    assert len(uploaded_items) == 2
+    fill_up_item = next(i for i in uploaded_items if i["question_type"] == "fillup")
+    match_up_item = next(i for i in uploaded_items if i["question_type"] == "match")
+    assert fill_up_item["is_practice"] is True
+    assert "priority queue" in fill_up_item["payload"]["explanation"]
+    assert match_up_item["is_practice"] is False
+    assert "FIFO Queue" in match_up_item["payload"]["explanation"]
+
+    # 3. Student MCQ Practice lists only is_practice=True items and never leaks explanation upfront
+    st_auth = _login(client, "arjun.rao@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+    list_res = client.get("/api/student/mcq-practice/questions?subject=Algorithms", headers=st_headers)
+    assert list_res.status_code == 200
+    listed_ids = {q["id"] for q in list_res.json()["questions"]}
+    assert prac_id in listed_ids
+    assert fill_up_item["id"] in listed_ids
+    assert quiz_only_id not in listed_ids
+    assert match_up_item["id"] not in listed_ids
+
+    prac_row = next(q for q in list_res.json()["questions"] if q["id"] == prac_id)
+    assert "explanation" not in prac_row["payload"]
+
+    # Direct check/status on Quiz-Only item must return 404 from practice API
+    blocked = client.post(
+        f"/api/student/mcq-practice/questions/{quiz_only_id}/check",
+        headers=st_headers,
+        json={"answer": {"answer": True}},
+    )
+    assert blocked.status_code == 404
+
+    # Checking Practice item returns its explanation
+    chk = client.post(
+        f"/api/student/mcq-practice/questions/{prac_id}/check",
+        headers=st_headers,
+        json={"answer": {"selected_index": 1}},
+    )
+    assert chk.status_code == 200
+    assert "Merge Sort always divides" in chk.json()["explanation"]
+
+    # Admin can still toggle Quiz-Only item -> Practice enabled via PATCH
+    toggled = client.patch(
+        f"/api/admin/question-bank/{quiz_only_id}",
+        headers=admin_headers,
+        json={"is_practice": True},
+    )
+    assert toggled.status_code == 200
+    assert toggled.json()["is_practice"] is True
+    listed_after = client.get("/api/student/mcq-practice/questions?subject=Algorithms", headers=st_headers)
+    assert quiz_only_id in {q["id"] for q in listed_after.json()["questions"]}
+
+    # 4. Quiz using Quiz-Only (is_practice=False) item still works in quizzes & exposes explanation on submit/instant-check
+    quiz_res = client.post(
+        "/api/admin/quizzes",
+        headers=admin_headers,
+        json={
+            "title": "Quiz Only Verification",
+            "duration_minutes": 15,
+            "passing_percentage": 50,
+            "max_violations": 3,
+            "show_answer": True,
+            "max_attempts": 1,
+            "questions": [
+                {
+                    "bank_item_id": match_up_item["id"],
+                    "question_type": "match",
+                    "prompt": match_up_item["prompt"],
+                    "marks": 2,
+                    "payload": match_up_item["payload"],
+                }
+            ],
+        },
+    )
+    assert quiz_res.status_code == 201, quiz_res.text
+    quiz_id = quiz_res.json()["id"]
+    assign_res = client.post(
+        f"/api/admin/quizzes/{quiz_id}/assign",
+        headers=admin_headers,
+        json={"student_ids": [st_id]},
+    )
+    assert assign_res.status_code == 200
+    st_assignments = client.get("/api/student/assignments", headers=st_headers).json()
+    assignment_id = next(a["assignment_id"] for a in st_assignments if a["quiz_id"] == quiz_id)
+    start_res = client.post(f"/api/student/assignments/{assignment_id}/start", headers=st_headers)
+    assert start_res.status_code == 200
+    attempt_data = start_res.json()
+    q_in_quiz = attempt_data["questions"][0]
+    assert "FIFO Queue" in q_in_quiz["instant_key"]["explanation"]
+
+    sub_res = client.post(
+        f"/api/student/attempts/{attempt_data['attempt_id']}/submit",
+        headers=st_headers,
+        json={"answers": {str(q_in_quiz["id"]): {"matches": {"0": "Queue", "1": "Stack"}}}},
+    )
+    assert sub_res.status_code == 200
+    assert "FIFO Queue" in sub_res.json()["graded_details"][0]["explanation"]
+
+
+def test_question_bank_full_edit_and_bulk_delete(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # Create 3 items (MCQ, Fillup, Coding)
+    q1 = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Java",
+            "topic": "Collections",
+            "question_type": "mcq",
+            "prompt": "Old MCQ prompt",
+            "marks": 1,
+            "is_practice": True,
+            "payload": {
+                "options": ["List", "Set", "Map", "Queue"],
+                "correct_option_index": 0,
+                "explanation": "Old explanation",
+            },
+        },
+    ).json()
+
+    q2 = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Java",
+            "topic": "Collections",
+            "question_type": "fillup",
+            "prompt": "FIFO structure is ___.",
+            "marks": 2,
+            "is_practice": False,
+            "payload": {
+                "accepted_answers": ["Queue"],
+                "case_sensitive": False,
+            },
+        },
+    ).json()
+
+    q3 = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Java Coding",
+            "topic": "Arrays",
+            "question_type": "coding",
+            "prompt": "Double Value",
+            "marks": 10,
+            "is_practice": True,
+            "payload": {
+                "title": "Double Value",
+                "description": "Return n * 2.",
+                "topic": "Arrays",
+                "difficulty": "Easy",
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "solve",
+                    "returnType": "int",
+                    "params": [{"name": "n", "type": "int"}],
+                },
+                "solution": "class Solution { public int solve(int n) { return n * 2; } }",
+                "input_testcases": [
+                    {"label": "Sample 1", "input": {"n": 3}, "expected": 6, "is_sample": True},
+                ],
+            },
+        },
+    ).json()
+
+    # Full edit of MCQ (subject, topic, prompt, marks, options, correct index, explanation, is_practice)
+    edit_res = client.patch(
+        f"/api/admin/question-bank/{q1['id']}",
+        headers=admin_headers,
+        json={
+            "subject": "Core Java",
+            "topic": "Generics",
+            "question_type": "mcq",
+            "prompt": "Updated MCQ prompt",
+            "marks": 4,
+            "is_practice": False,
+            "payload": {
+                "options": ["ArrayList", "HashSet", "HashMap"],
+                "correct_option_index": 2,
+                "explanation": "HashMap stores key-value entries.",
+            },
+        },
+    )
+    assert edit_res.status_code == 200, edit_res.text
+    edited = edit_res.json()
+    assert edited["subject"] == "Core Java"
+    assert edited["topic"] == "Generics"
+    assert edited["prompt"] == "Updated MCQ prompt"
+    assert edited["marks"] == 4.0
+    assert edited["is_practice"] is False
+    assert edited["payload"]["options"] == ["ArrayList", "HashSet", "HashMap"]
+    assert edited["payload"]["correct_option_index"] == 2
+    assert edited["payload"]["explanation"] == "HashMap stores key-value entries."
+
+    # Invalid edit returns 422 cleanly
+    bad_edit = client.patch(
+        f"/api/admin/question-bank/{q1['id']}",
+        headers=admin_headers,
+        json={
+            "question_type": "mcq",
+            "payload": {"options": ["Only One"], "correct_option_index": 0},
+        },
+    )
+    assert bad_edit.status_code == 422
+
+    # Full edit of Coding question
+    edit_coding = client.patch(
+        f"/api/admin/question-bank/{q3['id']}",
+        headers=admin_headers,
+        json={
+            "subject": "DSA",
+            "topic": "Math",
+            "question_type": "coding",
+            "prompt": "Triple Value",
+            "marks": 15,
+            "payload": {
+                "title": "Triple Value",
+                "description": "Return n * 3.",
+                "topic": "Math",
+                "difficulty": "Medium",
+                "hint": "Multiply by 3",
+                "constraints": ["0 <= n <= 1000"],
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "solve",
+                    "returnType": "int",
+                    "params": [{"name": "n", "type": "int"}],
+                },
+                "solution": "class Solution { public int solve(int n) { return n * 3; } }",
+                "input_testcases": [
+                    {"label": "Sample 1", "input": {"n": 3}, "expected": 9, "is_sample": True},
+                    {"label": "Hidden 1", "input": {"n": 5}, "expected": None, "is_sample": False},
+                ],
+            },
+        },
+    )
+    assert edit_coding.status_code == 200, edit_coding.text
+    assert edit_coding.json()["payload"]["title"] == "Triple Value"
+    assert edit_coding.json()["payload"]["difficulty"] == "Medium"
+    assert len(edit_coding.json()["payload"]["input_testcases"]) == 2
+
+    # Bulk delete q1 and q2 while preserving q3
+    bulk_del = client.post(
+        "/api/admin/question-bank/bulk-delete",
+        headers=admin_headers,
+        json={"item_ids": [q1["id"], q2["id"]]},
+    )
+    assert bulk_del.status_code == 200, bulk_del.text
+    assert bulk_del.json()["deleted_count"] == 2
+
+    remaining = client.get("/api/admin/question-bank", headers=admin_headers).json()
+    remaining_ids = {item["id"] for item in remaining["items"]}
+    assert q1["id"] not in remaining_ids
+    assert q2["id"] not in remaining_ids
+    assert q3["id"] in remaining_ids
+
+
+def test_mcq_practice_pagination_and_multiline_excel_prompt(client: TestClient):
+    import io
+    from openpyxl import Workbook
+
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Divya Menon", "email": "divya.menon@example.com", "phone": "+91 9833344455"},
+    )
+    assert st_res.status_code == 201
+    st_pw = st_res.json()["initial_password"]
+
+    # Build .xlsx containing 27 questions including a multi-line Java output program prompt
+    multiline_prompt = (
+        "What is the output of the following Java code?\n"
+        "int x = 5;_x000D_\n"
+        "System.out.println(++x + x++);"
+    )
+    wb = Workbook()
+    ws = wb.active
+    ws.append([
+        "subject", "topic", "question_type", "prompt", "marks",
+        "option_a", "option_b", "option_c", "option_d", "correct_answer",
+        "explanation", "is_practice",
+    ])
+    for idx in range(27):
+        prompt_val = (
+            multiline_prompt
+            if idx == 0
+            else f"Pagination Sample Output Question #{idx + 1}\nLine 2 value = {idx}"
+        )
+        ws.append([
+            "Java Output", "Expressions", "mcq", prompt_val, 1,
+            "11", "12", "13", "14", "B",
+            "++x is 6, then x++ uses 6.\nSum is 12.", "true",
+        ])
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    up_res = client.post(
+        "/api/admin/question-bank/upload",
+        headers=admin_headers,
+        files={
+            "file": (
+                "multiline_27.xlsx",
+                buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"default_subject": "Java Output", "default_topic": "Expressions"},
+    )
+    assert up_res.status_code == 201, up_res.text
+    uploaded = up_res.json()["items"]
+    assert len(uploaded) == 27
+    first_prompt = uploaded[0]["prompt"]
+    assert "\n" in first_prompt
+    assert "_x000D_" not in first_prompt
+    assert first_prompt.splitlines() == [
+        "What is the output of the following Java code?",
+        "int x = 5;",
+        "System.out.println(++x + x++);",
+    ]
+
+    st_auth = _login(client, "divya.menon@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+
+    # Verify default 25-per-page pagination on MCQ Practice endpoint
+    p1 = client.get(
+        "/api/student/mcq-practice/questions?subject=Java%20Output&page=1&page_size=25",
+        headers=st_headers,
+    )
+    assert p1.status_code == 200, p1.text
+    p1_data = p1.json()
+    assert p1_data["total_count"] == 27
+    assert p1_data["page"] == 1
+    assert p1_data["page_size"] == 25
+    assert p1_data["total_pages"] == 2
+    assert len(p1_data["questions"]) == 25
+    assert p1_data["questions"][0]["prompt"].splitlines() == [
+        "What is the output of the following Java code?",
+        "int x = 5;",
+        "System.out.println(++x + x++);",
+    ]
+
+    p2 = client.get(
+        "/api/student/mcq-practice/questions?subject=Java%20Output&page=2&page_size=25",
+        headers=st_headers,
+    )
+    assert p2.status_code == 200
+    p2_data = p2.json()
+    assert p2_data["page"] == 2
+    assert p2_data["total_pages"] == 2
+    assert len(p2_data["questions"]) == 2
+
+
+def test_coding_example_testcase_images_and_bank_get(client: TestClient):
+    import io
+    import zipfile
+
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Kiran Patel", "email": "kiran.patel@example.com", "phone": "+91 9844455566"},
+    )
+    assert st_res.status_code == 201
+    st_pw = st_res.json()["initial_password"]
+
+    # 1. Create coding item with image URL in example_testcases and verify GET /question-bank/{id}
+    img_url = "https://example.com/binary-tree-diagram.png"
+    created = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Java Coding",
+            "topic": "Trees",
+            "question_type": "coding",
+            "prompt": "Invert Binary Tree Visual",
+            "marks": 10,
+            "payload": {
+                "title": "Invert Binary Tree Visual",
+                "description": "Invert a binary tree given its root.",
+                "topic": "Trees",
+                "difficulty": "Easy",
+                "example_testcases": [
+                    {
+                        "input": "root = [4,2,7,1,3,6,9]",
+                        "output": "[4,7,2,9,6,3,1]",
+                        "explanation": "Swap children recursively.",
+                        "image": img_url,
+                    }
+                ],
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "solve",
+                    "returnType": "int",
+                    "params": [{"name": "n", "type": "int"}],
+                },
+                "solution": "class Solution { public int solve(int n) { return n; } }",
+                "input_testcases": [
+                    {"label": "S1", "input": {"n": 1}, "expected": 1, "is_sample": True}
+                ],
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    cid = created.json()["id"]
+
+    fetched = client.get(f"/api/admin/question-bank/{cid}", headers=admin_headers)
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["payload"]["example_testcases"][0]["image"] == img_url
+
+    missing = client.get("/api/admin/question-bank/999999", headers=admin_headers)
+    assert missing.status_code == 404
+
+    # Student coding practice detail exposes the example image
+    st_auth = _login(client, "kiran.patel@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+    detail = client.get(f"/api/student/practice/questions/{cid}", headers=st_headers)
+    assert detail.status_code == 200
+    assert detail.json()["payload"]["example_testcases"][0]["image"] == img_url
+
+    # 2. Verify .docx embedded image + inline Image: URL parsing in Example Testcases
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc```\x00\x00"
+        b"\x00\x05\x00\x01\xa5\xf6E@\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    docx_buf = io.BytesIO()
+    with zipfile.ZipFile(docx_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Default Extension="png" ContentType="image/png"/>'
+            '<Override PartName="/word/document.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="word/document.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "word/_rels/document.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rImg1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="media/sample.png"/>'
+            "</Relationships>",
+        )
+        zf.writestr("word/media/sample.png", tiny_png)
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            "<w:body>"
+            "<w:p><w:r><w:t>Question Type: coding</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Subject: Java Coding</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Topic: Graphs</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Title: Graph Embedded Visual</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Description: Traverse graph nodes.</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Example Testcases:</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Input: n = 3 | Output: 3 | Explanation: First diagram</w:t></w:r></w:p>"
+            "<w:p><w:r><w:drawing><a:blip r:embed=\"rImg1\"/></w:drawing></w:r></w:p>"
+            "<w:p><w:r><w:t>Input: n = 4 | Output: 4 | Explanation: Link diagram | Image: https://example.com/graph2.png</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Method Definition: int solve(int n)</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Solution: class Solution { public int solve(int n) { return n; } }</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>Input Testcases: S1 | n=3 | expected=3 | sample=true</w:t></w:r></w:p>"
+            "</w:body></w:document>",
+        )
+
+    up_docx = client.post(
+        "/api/admin/question-bank/upload",
+        headers=admin_headers,
+        files={
+            "file": (
+                "visual_coding.docx",
+                docx_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+        data={"default_subject": "Java Coding", "default_topic": "Graphs"},
+    )
+    assert up_docx.status_code == 201, up_docx.text
+    ex_cases = up_docx.json()["items"][0]["payload"]["example_testcases"]
+    assert len(ex_cases) == 2
+    assert ex_cases[0]["image"].startswith("data:image/png;base64,")
+    assert ex_cases[1]["image"] == "https://example.com/graph2.png"

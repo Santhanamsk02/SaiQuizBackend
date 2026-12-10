@@ -1,6 +1,8 @@
+import base64
 import csv
 import io
 import json
+import mimetypes
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -27,6 +29,8 @@ TEMPLATE_HEADERS = [
     "correct_answer",
     "case_sensitive",
     "match_pairs",
+    "explanation",
+    "is_practice",
     "title",
     "difficulty",
     "description",
@@ -81,6 +85,8 @@ SAMPLE_ROWS = [
         "B",
         "false",
         "",
+        "Queue follows FIFO (First In First Out) order.",
+        "true",
         "",
         "",
         "",
@@ -107,6 +113,8 @@ SAMPLE_ROWS = [
         "Transfer|transfer",
         "false",
         "",
+        "HTTP stands for HyperText Transfer Protocol.",
+        "true",
         "",
         "",
         "",
@@ -133,6 +141,8 @@ SAMPLE_ROWS = [
         "",
         "false",
         "HTTP=80 | HTTPS=443 | SSH=22",
+        "HTTP uses port 80, HTTPS uses port 443, and SSH uses port 22.",
+        "true",
         "",
         "",
         "",
@@ -159,6 +169,8 @@ SAMPLE_ROWS = [
         "True",
         "false",
         "",
+        "All four Coffman conditions are required for a deadlock to occur.",
+        "false",
         "",
         "",
         "",
@@ -185,12 +197,14 @@ SAMPLE_ROWS = [
         "",
         "",
         "",
+        "",
+        "true",
         "Two Sum",
         "Easy",
         "Given an array of integers nums and an integer target, return indices of the two numbers such that they add up to target. You may not use the same element twice.",
         "Use a HashMap to store value -> index while scanning once from left to right.",
         "2 <= nums.length <= 10^4\n-10^9 <= nums[i] <= 10^9\nOnly one valid answer exists.",
-        "Input: nums = [2, 7, 11, 15], target = 9 | Output: [0, 1] | Explanation: nums[0] + nums[1] == 9\nInput: nums = [3, 2, 4], target = 6 | Output: [1, 2] | Explanation: nums[1] + nums[2] == 6",
+        "Input: nums = [2, 7, 11, 15], target = 9 | Output: [0, 1] | Explanation: nums[0] + nums[1] == 9 | Image: https://example.com/two-sum-example.png\nInput: nums = [3, 2, 4], target = 6 | Output: [1, 2] | Explanation: nums[1] + nums[2] == 6",
         "int[] twoSum(int[] nums, int target) | comparison=unordered_int_array | class=Solution",
         SAMPLE_TWO_SUM_STARTER,
         SAMPLE_TWO_SUM_SOLUTION,
@@ -234,7 +248,9 @@ def _clean_cell(val: Any) -> str:
         return "true" if val else "false"
     if isinstance(val, float) and val.is_integer():
         return str(int(val))
-    return str(val).strip()
+    text = str(val).replace("_x000D_\n", "\n").replace("_x000D_", "\n")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip()
 
 
 def _parse_bool(val: str, default: bool | None = None) -> bool | None:
@@ -404,6 +420,7 @@ def _parse_coding_examples(raw: str) -> List[Dict[str, str]]:
                 "input": str(item.get("input", "")).strip(),
                 "output": str(item.get("output", "")).strip(),
                 "explanation": str(item.get("explanation") or item.get("description") or "").strip(),
+                "image": str(item.get("image") or item.get("image_url") or "").strip(),
             }
             for item in loaded
         ]
@@ -411,13 +428,25 @@ def _parse_coding_examples(raw: str) -> List[Dict[str, str]]:
     examples: List[Dict[str, str]] = []
     lines = [line.strip() for line in re.split(r"(?:\|\||\n)", text) if line.strip()]
     for line in lines:
+        low_line = line.lower()
+        if low_line.startswith("__docx_image__:"):
+            img_val = line.split(":", 1)[1].strip()
+            if examples and img_val:
+                examples[-1]["image"] = img_val
+            continue
+        if (low_line.startswith("image:") or low_line.startswith("img:") or low_line.startswith("image_url:")) and "|" not in line and "=>" not in line:
+            img_val = line.split(":", 1)[1].strip()
+            if examples and img_val:
+                examples[-1]["image"] = img_val
+            continue
+
         if "=>" in line:
             segs = [s.strip() for s in line.split("=>")]
         else:
             segs = [s.strip() for s in line.split("|")]
         if len(segs) < 2:
             raise ValueError(
-                f"Invalid example testcase '{line}'. Use 'Input: ... | Output: ... | Explanation: ...'."
+                f"Invalid example testcase '{line}'. Use 'Input: ... | Output: ... | Explanation: ... | Image: ...'."
             )
 
         def _strip_prefix(val: str, prefixes: Tuple[str, ...]) -> str:
@@ -429,8 +458,22 @@ def _parse_coding_examples(raw: str) -> List[Dict[str, str]]:
 
         ex_in = _strip_prefix(segs[0], ("input:", "in:"))
         ex_out = _strip_prefix(segs[1], ("output:", "expected:", "out:"))
-        ex_exp = _strip_prefix(segs[2], ("explanation:", "description:", "desc:")) if len(segs) > 2 else ""
-        examples.append({"input": ex_in, "output": ex_out, "explanation": ex_exp})
+        ex_exp = ""
+        ex_img = ""
+        for extra_seg in segs[2:]:
+            low_seg = extra_seg.lower()
+            if low_seg.startswith("image:") or low_seg.startswith("img:") or low_seg.startswith("image_url:"):
+                ex_img = _strip_prefix(extra_seg, ("image_url:", "image:", "img:"))
+            elif not ex_exp:
+                ex_exp = _strip_prefix(extra_seg, ("explanation:", "description:", "desc:"))
+            else:
+                ex_exp = f"{ex_exp} | {extra_seg}".strip()
+        examples.append({
+            "input": ex_in,
+            "output": ex_out,
+            "explanation": ex_exp,
+            "image": ex_img,
+        })
     return examples
 
 
@@ -568,6 +611,7 @@ def _parse_row_dict(
     row_num: int,
     default_subject: str,
     default_topic: str,
+    default_is_practice: bool = True,
 ) -> Dict[str, Any]:
     norm_row = {str(k).strip().lower().replace(" ", "_"): _clean_cell(v) for k, v in row.items() if k is not None}
 
@@ -592,6 +636,22 @@ def _parse_row_dict(
 
     subject = norm_row.get("subject") or ("Java Coding" if q_type == "coding" and default_subject == "General" else default_subject) or "General"
     topic = norm_row.get("topic") or default_topic or "General"
+    explanation = (norm_row.get("explanation") or norm_row.get("answer_explanation") or "").strip()
+
+    raw_is_practice = (
+        norm_row.get("is_practice")
+        or norm_row.get("ispractice")
+        or norm_row.get("practice")
+        or norm_row.get("is_for_practice")
+        or ""
+    )
+    if raw_is_practice:
+        parsed_practice = _parse_bool(raw_is_practice, default=None)
+        if parsed_practice is None:
+            raise ValueError(f"Row {row_num}: invalid is_practice '{raw_is_practice}'. Use true or false.")
+        is_practice = parsed_practice
+    else:
+        is_practice = bool(default_is_practice)
 
     payload: Dict[str, Any]
     if q_type == "mcq":
@@ -626,7 +686,7 @@ def _parse_row_dict(
             raise ValueError(
                 f"Row {row_num}: correct_answer '{ans_raw}' does not match A-F, 1-{len(options)}, or any option text."
             )
-        payload = {"options": options, "correct_option_index": correct_idx}
+        payload = {"options": options, "correct_option_index": correct_idx, "explanation": explanation}
 
     elif q_type == "fillup":
         ans_raw = norm_row.get("correct_answer", "")
@@ -637,6 +697,7 @@ def _parse_row_dict(
         payload = {
             "accepted_answers": accepted,
             "case_sensitive": bool(case_sensitive),
+            "explanation": explanation,
         }
 
     elif q_type == "match":
@@ -647,7 +708,7 @@ def _parse_row_dict(
             raise ValueError(f"Row {row_num}: {exc}") from exc
         if not (2 <= len(pairs) <= 8):
             raise ValueError(f"Row {row_num}: Match requires 2 to 8 pairs (e.g. 'HTTP=80 | HTTPS=443').")
-        payload = {"pairs": pairs}
+        payload = {"pairs": pairs, "explanation": explanation}
 
     elif q_type == "coding":
         try:
@@ -690,7 +751,7 @@ def _parse_row_dict(
         parsed = _parse_bool(ans_raw, default=None)
         if parsed is None:
             raise ValueError(f"Row {row_num}: True/False correct_answer must be True or False (got '{ans_raw}').")
-        payload = {"correct_answer": parsed}
+        payload = {"correct_answer": parsed, "explanation": explanation}
 
     return {
         "subject": subject.strip(),
@@ -698,6 +759,7 @@ def _parse_row_dict(
         "question_type": q_type,
         "prompt": prompt.strip(),
         "marks": marks,
+        "is_practice": is_practice,
         "payload": payload,
     }
 
@@ -709,13 +771,36 @@ def _extract_docx_paragraphs_and_tables(content: bytes) -> Tuple[List[str], List
     except zipfile.BadZipFile as exc:
         raise ValueError("Invalid .docx file (corrupted archive).") from exc
 
+    rel_images: Dict[str, str] = {}
     with zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("Invalid .docx file: missing word/document.xml.")
         xml_bytes = zf.read("word/document.xml")
+        if "word/_rels/document.xml.rels" in zf.namelist():
+            try:
+                rels_root = ET.fromstring(zf.read("word/_rels/document.xml.rels"))
+                for rel in rels_root:
+                    rid = rel.attrib.get("Id", "")
+                    target = rel.attrib.get("Target", "")
+                    if not rid or not target:
+                        continue
+                    zip_path = target.lstrip("/")
+                    if not zip_path.startswith("word/"):
+                        zip_path = f"word/{zip_path}"
+                    if zip_path in zf.namelist() and any(
+                        zip_path.lower().endswith(ext)
+                        for ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
+                    ):
+                        mime, _ = mimetypes.guess_type(zip_path)
+                        mime = mime or "image/png"
+                        b64 = base64.b64encode(zf.read(zip_path)).decode("ascii")
+                        rel_images[rid] = f"data:{mime};base64,{b64}"
+            except ET.ParseError:
+                pass
 
     root = ET.fromstring(xml_bytes)
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    r_embed_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
     body = root.find("w:body", ns)
     if body is None:
         return [], []
@@ -730,6 +815,10 @@ def _extract_docx_paragraphs_and_tables(content: bytes) -> Tuple[List[str], List
                 chunks.append("    ")
             elif tag == "br":
                 chunks.append("\n")
+            elif tag == "blip":
+                rid = node.attrib.get(r_embed_attr)
+                if rid and rid in rel_images:
+                    chunks.append(f"\n__DOCX_IMAGE__:{rel_images[rid]}\n")
         return "".join(chunks).rstrip()
 
     paragraphs: List[str] = []
@@ -798,6 +887,13 @@ _DOCX_FIELD_ALIASES = {
     "case_sensitive": "case_sensitive",
     "match pairs": "match_pairs",
     "match_pairs": "match_pairs",
+    "explanation": "explanation",
+    "answer explanation": "explanation",
+    "answer_explanation": "explanation",
+    "is practice": "is_practice",
+    "is_practice": "is_practice",
+    "ispractice": "is_practice",
+    "practice": "is_practice",
 }
 
 
@@ -877,6 +973,7 @@ def parse_questions_file(
     filename: str,
     default_subject: str = "General",
     default_topic: str = "General",
+    default_is_practice: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Parse an uploaded .csv, .xlsx, or .docx file into validated question dicts + error strings."""
     lower_name = (filename or "").lower()
@@ -930,7 +1027,15 @@ def parse_questions_file(
     errors: List[str] = []
     for row_num, row_dict in rows_with_nums:
         try:
-            parsed.append(_parse_row_dict(row_dict, row_num, default_subject, default_topic))
+            parsed.append(
+                _parse_row_dict(
+                    row_dict,
+                    row_num,
+                    default_subject,
+                    default_topic,
+                    default_is_practice=default_is_practice,
+                )
+            )
         except ValueError as exc:
             errors.append(str(exc))
 
@@ -966,8 +1071,8 @@ def build_sample_xlsx_bytes() -> bytes:
     widths = {
         "A": 20, "B": 20, "C": 15, "D": 44, "E": 8,
         "F": 14, "G": 14, "H": 14, "I": 14, "J": 10, "K": 10,
-        "L": 20, "M": 14, "N": 30, "O": 22, "P": 12, "Q": 44,
-        "R": 32, "S": 32, "T": 44, "U": 44, "V": 38, "W": 48, "X": 48,
+        "L": 20, "M": 14, "N": 30, "O": 36, "P": 14, "Q": 22, "R": 12, "S": 44,
+        "T": 32, "U": 32, "V": 44, "W": 44, "X": 38, "Y": 48, "Z": 48,
     }
     for col_letter, width in widths.items():
         ws.column_dimensions[col_letter].width = width
@@ -989,12 +1094,14 @@ def build_sample_xlsx_bytes() -> bytes:
         ["correct_answer", "mcq, fillup, true_false", "MCQ: A-F, 1-6, or exact option text. Fillup: variants separated by '|'. True/False: True or False."],
         ["case_sensitive", "fillup (optional)", "true or false (defaults to false)."],
         ["match_pairs", "match", "2 to 8 pairs in 'Left=Right | Left2=Right2' format."],
+        ["explanation", "mcq, fillup, match, true_false (optional)", "Optional answer explanation shown after answering or in results."],
+        ["is_practice", "mcq, fillup, match, true_false (optional)", "true (default, visible on MCQ Practice + Quizzes) or false (strictly Quiz-only)."],
         ["title", "coding", "LeetCode problem title (e.g. Two Sum)."],
         ["difficulty", "coding (optional)", "Easy, Medium (default), or Hard."],
         ["description", "coding", "Full problem description shown to students."],
         ["hint", "coding (optional)", "Optional algorithmic hint."],
         ["constraints", "coding (optional)", "One constraint per line, separated by newlines or ';'."],
-        ["example_testcases", "coding (optional)", "One per line: 'Input: ... | Output: ... | Explanation: ...' (or JSON list)."],
+        ["example_testcases", "coding (optional)", "One per line: 'Input: ... | Output: ... | Explanation: ... | Image: https://...' (or JSON list with optional image)."],
         ["method_definition", "coding", "Java signature e.g. 'int[] twoSum(int[] nums, int target) | comparison=unordered_int_array | class=Solution' (or JSON object)."],
         ["starter_code", "coding (optional)", "Student starter template; auto-generated from method_definition if left blank."],
         ["solution", "coding", "Complete reference Java class solution."],
@@ -1016,6 +1123,7 @@ def build_sample_docx_bytes() -> bytes:
     lines = [
         "Quiz Portal for Sai - Coding & Question Bulk Upload Template (.docx)",
         "Separate each question block with '===' on its own line.",
+        "Optional Example Image: Add '| Image: https://...' on an Example line, OR paste an image directly below an Example line in Word.",
         "===",
         "Question Type: coding",
         "Subject: Java Coding",
@@ -1033,7 +1141,7 @@ def build_sample_docx_bytes() -> bytes:
         "-10^9 <= nums[i] <= 10^9",
         "Only one valid answer exists.",
         "Example Testcases:",
-        "Input: nums = [2, 7, 11, 15], target = 9 | Output: [0, 1] | Explanation: Because nums[0] + nums[1] == 9, we return [0, 1].",
+        "Input: nums = [2, 7, 11, 15], target = 9 | Output: [0, 1] | Explanation: Because nums[0] + nums[1] == 9, we return [0, 1]. | Image: https://example.com/two-sum-example.png",
         "Input: nums = [3, 2, 4], target = 6 | Output: [1, 2] | Explanation: Because nums[1] + nums[2] == 6, we return [1, 2].",
         "Method Definition:",
         "int[] twoSum(int[] nums, int target) | comparison=unordered_int_array | class=Solution",
@@ -1076,6 +1184,8 @@ def build_sample_docx_bytes() -> bytes:
         "Option C: super",
         "Option D: import",
         "Correct Answer: B",
+        "Explanation: The extends keyword allows a Java class to inherit from a superclass.",
+        "Is Practice: true",
     ]
 
     paragraphs_xml = "".join(

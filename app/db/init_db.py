@@ -24,6 +24,9 @@ def _ensure_missing_columns() -> None:
             ("bank_item_id", "INTEGER"),
             ("section_id", "VARCHAR(64)"),
         ],
+        "question_bank": [
+            ("is_practice", "BOOLEAN NOT NULL DEFAULT 1" if is_sqlite else "BOOLEAN NOT NULL DEFAULT TRUE"),
+        ],
         "quiz_attempts": [
             ("attempt_number", "INTEGER NOT NULL DEFAULT 1"),
             ("locked_answers", "TEXT NOT NULL DEFAULT '{}'" if is_sqlite else "JSONB NOT NULL DEFAULT '{}'::jsonb"),

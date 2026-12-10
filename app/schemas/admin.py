@@ -185,6 +185,8 @@ def _build_default_java_starter(method_def: Dict[str, Any]) -> str:
 
 
 def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, Any]) -> Dict[str, Any]:
+    explanation = str(p.get("explanation") or "").strip()
+
     if q_type == "mcq":
         options = p.get("options")
         correct_idx = p.get("correct_option_index")
@@ -198,6 +200,7 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
         return {
             "options": cleaned_options,
             "correct_option_index": correct_idx,
+            "explanation": explanation,
         }
 
     if q_type == "fillup":
@@ -210,6 +213,7 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
         return {
             "accepted_answers": cleaned_accepted,
             "case_sensitive": bool(p.get("case_sensitive", False)),
+            "explanation": explanation,
         }
 
     if q_type == "match":
@@ -225,7 +229,7 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
             if not left or not right:
                 raise ValueError("Match pair left and right values cannot be empty")
             cleaned_pairs.append({"left": left, "right": right})
-        return {"pairs": cleaned_pairs}
+        return {"pairs": cleaned_pairs, "explanation": explanation}
 
     if q_type == "coding":
         title = str(p.get("title", "")).strip()
@@ -259,12 +263,14 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
             ex_in = str(ex.get("input", "")).strip()
             ex_out = str(ex.get("output", "")).strip()
             ex_exp = str(ex.get("explanation", "") or ex.get("description", "") or "").strip()
+            ex_img = str(ex.get("image", "") or ex.get("image_url", "") or "").strip()
             if not ex_in or not ex_out:
                 raise ValueError("Each example testcase requires input and output")
             example_testcases.append({
                 "input": ex_in,
                 "output": ex_out,
                 "explanation": ex_exp,
+                "image": ex_img,
             })
 
         method_raw = p.get("method_definition")
@@ -348,7 +354,7 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
     correct_answer = p.get("correct_answer")
     if not isinstance(correct_answer, bool):
         raise ValueError("True/False question requires a boolean correct_answer")
-    return {"correct_answer": correct_answer}
+    return {"correct_answer": correct_answer, "explanation": explanation}
 
 
 class QuizSectionIn(BaseModel):
@@ -419,6 +425,7 @@ class QuestionBankItemCreate(BaseModel):
     question_type: QuestionType
     prompt: str = Field(min_length=1, max_length=4000)
     marks: float = Field(default=1.0, gt=0, le=100)
+    is_practice: bool = True
     payload: Dict[str, Any]
 
     @field_validator("subject", "topic", "prompt")
@@ -435,6 +442,35 @@ class QuestionBankItemCreate(BaseModel):
         return self
 
 
+class QuestionBankItemUpdate(BaseModel):
+    subject: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    topic: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    question_type: Optional[QuestionType] = None
+    prompt: Optional[str] = Field(default=None, min_length=1, max_length=4000)
+    marks: Optional[float] = Field(default=None, gt=0, le=100)
+    is_practice: Optional[bool] = None
+    explanation: Optional[str] = Field(default=None, max_length=4000)
+    payload: Optional[Dict[str, Any]] = None
+
+    @field_validator("subject", "topic", "prompt")
+    @classmethod
+    def clean_optional_non_empty(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be blank")
+        return cleaned
+
+
+class BulkDeleteBankRequest(BaseModel):
+    item_ids: List[int] = Field(min_length=1, max_length=5000)
+
+
+class BulkDeleteBankResponse(BaseModel):
+    deleted_count: int
+
+
 class QuestionBankItemOut(BaseModel):
     id: int
     subject: str
@@ -442,6 +478,7 @@ class QuestionBankItemOut(BaseModel):
     question_type: QuestionType
     prompt: str
     marks: float
+    is_practice: bool = True
     payload: Dict[str, Any]
     created_at: datetime
 
@@ -482,6 +519,7 @@ class ParsedQuestionPreview(BaseModel):
     question_type: QuestionType
     prompt: str
     marks: float
+    is_practice: bool = True
     payload: Dict[str, Any]
     bank_item_id: Optional[int] = None
 
