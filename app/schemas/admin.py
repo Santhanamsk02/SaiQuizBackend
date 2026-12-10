@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
@@ -65,32 +66,118 @@ ALLOWED_JAVA_TYPES = {
     "double[]",
     "String[]",
     "int[][]",
+    "List<Integer>",
+    "List<Long>",
+    "List<Double>",
+    "List<Boolean>",
+    "List<String>",
+    "List<List<Integer>>",
+    "List<List<String>>",
+    "Set<Integer>",
+    "Set<String>",
+    "Map<String, Integer>",
+    "Map<Integer, Integer>",
+    "Map<String, String>",
+    "Map<Integer, List<Integer>>",
+    "ListNode",
+    "TreeNode",
+    "Node",
     "void",
+}
+
+
+def normalize_java_type(raw_type: str) -> str:
+    """Normalize whitespace in generic Java type signatures (e.g., Map<String,Integer> -> Map<String, Integer>)."""
+    text = re.sub(r"\s+", " ", str(raw_type or "")).strip()
+    if "<" not in text:
+        return text
+    text = re.sub(r"\s*<\s*", "<", text)
+    text = re.sub(r"\s*>\s*", ">", text)
+    text = re.sub(r"\s*,\s*", ", ", text)
+    return text
+
+
+_NODE_DEFINITION_COMMENTS = {
+    "ListNode": (
+        "/*\n"
+        " * Definition for singly-linked list:\n"
+        " * public class ListNode {\n"
+        " *     public int val;\n"
+        " *     public ListNode next;\n"
+        " *     public ListNode() {}\n"
+        " *     public ListNode(int val) { this.val = val; }\n"
+        " *     public ListNode(int val, ListNode next) { this.val = val; this.next = next; }\n"
+        " * }\n"
+        " */\n"
+    ),
+    "TreeNode": (
+        "/*\n"
+        " * Definition for a binary tree node:\n"
+        " * public class TreeNode {\n"
+        " *     public int val;\n"
+        " *     public TreeNode left;\n"
+        " *     public TreeNode right;\n"
+        " *     public TreeNode() {}\n"
+        " *     public TreeNode(int val) { this.val = val; }\n"
+        " *     public TreeNode(int val, TreeNode left, TreeNode right) {\n"
+        " *         this.val = val; this.left = left; this.right = right;\n"
+        " *     }\n"
+        " * }\n"
+        " */\n"
+    ),
+    "Node": (
+        "/*\n"
+        " * Definition for a graph Node:\n"
+        " * public class Node {\n"
+        " *     public int val;\n"
+        " *     public List<Node> neighbors;\n"
+        " *     public Node() { val = 0; neighbors = new ArrayList<>(); }\n"
+        " *     public Node(int _val) { val = _val; neighbors = new ArrayList<>(); }\n"
+        " *     public Node(int _val, ArrayList<Node> _neighbors) { val = _val; neighbors = _neighbors; }\n"
+        " * }\n"
+        " */\n"
+    ),
 }
 
 
 def _build_default_java_starter(method_def: Dict[str, Any]) -> str:
     class_name = method_def.get("className") or "Solution"
     method_name = method_def.get("methodName") or "solve"
-    return_type = method_def.get("returnType") or "int"
+    return_type = normalize_java_type(method_def.get("returnType") or "int")
     params = method_def.get("params") or []
-    param_str = ", ".join(f"{p['type']} {p['name']}" for p in params)
-    default_return = {
-        "void": "",
-        "int": "        return 0;",
-        "long": "        return 0L;",
-        "double": "        return 0.0;",
-        "boolean": "        return false;",
-        "String": '        return "";',
-        "int[]": "        return new int[0];",
-        "long[]": "        return new long[0];",
-        "double[]": "        return new double[0];",
-        "String[]": "        return new String[0];",
-        "int[][]": "        return new int[0][0];",
-    }.get(return_type, "        return null;")
+    param_str = ", ".join(f"{normalize_java_type(p['type'])} {p['name']}" for p in params)
+
+    used_types = {return_type} | {normalize_java_type(p.get("type", "")) for p in params}
+    node_header = "".join(
+        _NODE_DEFINITION_COMMENTS[t]
+        for t in ("ListNode", "TreeNode", "Node")
+        if t in used_types
+    )
+
+    if return_type.startswith("List<"):
+        default_return = "        return new ArrayList<>();"
+    elif return_type.startswith("Set<"):
+        default_return = "        return new HashSet<>();"
+    elif return_type.startswith("Map<"):
+        default_return = "        return new HashMap<>();"
+    else:
+        default_return = {
+            "void": "",
+            "int": "        return 0;",
+            "long": "        return 0L;",
+            "double": "        return 0.0;",
+            "boolean": "        return false;",
+            "String": '        return "";',
+            "int[]": "        return new int[0];",
+            "long[]": "        return new long[0];",
+            "double[]": "        return new double[0];",
+            "String[]": "        return new String[0];",
+            "int[][]": "        return new int[0][0];",
+        }.get(return_type, "        return null;")
     body = f"\n{default_return}\n" if default_return else "\n"
     return (
         "import java.util.*;\n\n"
+        f"{node_header}"
         f"class {class_name} {{\n"
         f"    public {return_type} {method_name}({param_str}) {{{body}    }}\n"
         "}\n"
@@ -144,6 +231,7 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
         title = str(p.get("title", "")).strip()
         description = str(p.get("description", "")).strip()
         topic = str(p.get("topic", "") or "Java Coding").strip()
+        subtopic = str(p.get("subtopic", "") or "").strip()
         difficulty = str(p.get("difficulty", "") or "Medium").strip()
         if difficulty not in {"Easy", "Medium", "Hard"}:
             difficulty = "Medium"
@@ -184,9 +272,9 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
             raise ValueError("Coding question requires method_definition")
         class_name = str(method_raw.get("className", "") or "Solution").strip() or "Solution"
         method_name = str(method_raw.get("methodName", "")).strip()
-        return_type = str(method_raw.get("returnType", "") or "int").strip()
+        return_type = normalize_java_type(method_raw.get("returnType", "") or "int")
         comparison = str(method_raw.get("comparison", "") or "exact").strip()
-        if comparison not in {"exact", "unordered_int_array"}:
+        if comparison not in {"exact", "unordered_int_array", "unordered"}:
             comparison = "exact"
         if not method_name:
             raise ValueError("method_definition requires methodName")
@@ -201,7 +289,7 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
             if not isinstance(prm, dict):
                 raise ValueError("Each method parameter must have name and type")
             p_name = str(prm.get("name", "")).strip()
-            p_type = str(prm.get("type", "")).strip()
+            p_type = normalize_java_type(prm.get("type", ""))
             if not p_name or p_type not in (ALLOWED_JAVA_TYPES - {"void"}):
                 raise ValueError(f"Invalid method parameter: {p_name} ({p_type})")
             params.append({"name": p_name, "type": p_type})
@@ -246,6 +334,7 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
             "title": title,
             "description": description,
             "topic": topic,
+            "subtopic": subtopic,
             "difficulty": difficulty,
             "hint": hint,
             "constraints": constraints,

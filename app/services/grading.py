@@ -84,7 +84,7 @@ def build_student_question_view(
 
     result: Dict[str, Any] = {
         "id": question.id,
-        "order_index": question.order_index,
+        "order_index": getattr(question, "order_index", 0),
         "section_id": section_id_override if section_id_override is not None else getattr(question, "section_id", None),
         "question_type": q_type,
         "prompt": question.prompt,

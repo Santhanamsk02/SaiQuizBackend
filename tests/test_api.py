@@ -1044,3 +1044,337 @@ def test_repeat_only_failed_and_unseen_questions_across_attempts(client: TestCli
     att3 = client.post(f"/api/student/assignments/{a_id}/start", headers=st_headers).json()
     assert att3["attempt_number"] == 3
     assert len(att3["questions"]) == 3
+
+
+def test_dsa_collections_and_node_signatures_supported(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # Verify creating coding questions with TreeNode, List<List<Integer>>, Set<Integer>, Map<String, Integer>, ListNode, Node
+    quiz_res = client.post(
+        "/api/admin/quizzes",
+        headers=admin_headers,
+        json={
+            "title": "DSA Structures Assessment",
+            "duration_minutes": 45,
+            "sections": [
+                {"id": "dsa_sec", "title": "DSA Coding", "allowed_types": ["coding"], "questions_to_ask": 3},
+            ],
+            "questions": [
+                {
+                    "question_type": "coding",
+                    "prompt": "Binary Tree Level Order Traversal",
+                    "marks": 10,
+                    "payload": {
+                        "title": "Level Order Traversal",
+                        "description": "Return level order traversal as List<List<Integer>>.",
+                        "method_definition": {
+                            "className": "Solution",
+                            "methodName": "levelOrder",
+                            "returnType": "List<List<Integer>>",
+                            "params": [{"name": "root", "type": "TreeNode"}],
+                            "comparison": "exact",
+                        },
+                        "solution": "import java.util.*; class Solution { public List<List<Integer>> levelOrder(TreeNode root) { return new ArrayList<>(); } }",
+                        "input_testcases": [
+                            {"label": "Sample 1", "input": {"root": [3, 9, 20, None, None, 15, 7]}, "expected": [[3], [9, 20], [15, 7]], "is_sample": True}
+                        ],
+                    },
+                },
+                {
+                    "question_type": "coding",
+                    "prompt": "Frequency Count & Unique Elements",
+                    "marks": 10,
+                    "payload": {
+                        "title": "Group Frequencies",
+                        "description": "Count frequencies across string list.",
+                        "method_definition": {
+                            "className": "Solution",
+                            "methodName": "countFreq",
+                            "returnType": "Map<String, Integer>",
+                            "params": [{"name": "items", "type": "List<String>"}, {"name": "allowed", "type": "Set<String>"}],
+                            "comparison": "unordered",
+                        },
+                        "solution": "import java.util.*; class Solution { public Map<String, Integer> countFreq(List<String> items, Set<String> allowed) { return new HashMap<>(); } }",
+                        "input_testcases": [
+                            {"label": "Sample 1", "input": {"items": ["a", "b", "a"], "allowed": ["a"]}, "expected": {"a": 2}, "is_sample": True}
+                        ],
+                    },
+                },
+                {
+                    "question_type": "coding",
+                    "prompt": "Clone Graph / Reverse ListNode",
+                    "marks": 10,
+                    "payload": {
+                        "title": "Clone Graph",
+                        "description": "Clone undirected graph.",
+                        "method_definition": {
+                            "className": "Solution",
+                            "methodName": "cloneGraph",
+                            "returnType": "Node",
+                            "params": [{"name": "node", "type": "Node"}],
+                        },
+                        "solution": "import java.util.*; class Solution { public Node cloneGraph(Node node) { return node; } }",
+                        "input_testcases": [
+                            {"label": "Sample 1", "input": {"node": [[2, 4], [1, 3], [2, 4], [1, 3]]}, "expected": [[2, 4], [1, 3], [2, 4], [1, 3]], "is_sample": True}
+                        ],
+                    },
+                },
+            ],
+        },
+    )
+    assert quiz_res.status_code == 201, quiz_res.text
+    created = quiz_res.json()
+    assert len(created["questions"]) == 3
+    # Verify TreeNode starter comment auto-generated cleanly
+    tree_starter = created["questions"][0]["payload"]["method_definition"]["starter_code"]
+    assert "class TreeNode" in tree_starter
+    assert "return new ArrayList<>();" in tree_starter
+
+    # Verify CSV bulk import with generic parameters containing commas e.g. Map<String, Integer>
+    csv_body = (
+        "question_type,prompt,marks,title,topic,difficulty,description,method_definition,solution,input_testcases\n"
+        '"coding","Frequency Map",10,"Frequency Map","Hashing","Easy","Count words.","Map<String, Integer> wordCounts(List<String> words, Map<Integer, List<Integer>> graph) | comparison=unordered","import java.util.*; class Solution { public Map<String, Integer> wordCounts(List<String> words, Map<Integer, List<Integer>> graph) { return new HashMap<>(); } }","Case 1 | words=[""hi"",""hi""], graph={""1"":[2,3]} | expected={""hi"":2} | sample=true"'
+    )
+    imp = client.post(
+        "/api/admin/question-bank/upload",
+        headers=admin_headers,
+        data={"default_subject": "DSA", "default_topic": "Hashing"},
+        files={"file": ("dsa_bank.csv", csv_body.encode("utf-8"), "text/csv")},
+    )
+    assert imp.status_code == 201, imp.text
+    imp_data = imp.json()
+    assert imp_data["imported_count"] == 1
+    q_imp = imp_data["items"][0]["payload"]
+    assert q_imp["method_definition"]["returnType"] == "Map<String, Integer>"
+    assert q_imp["method_definition"]["params"] == [
+        {"type": "List<String>", "name": "words"},
+        {"type": "Map<Integer, List<Integer>>", "name": "graph"},
+    ]
+
+
+def test_student_coding_practice_module(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Vikram Das", "email": "vikram.das@example.com", "phone": "+91 9877778888"},
+    )
+    assert st_res.status_code == 201
+    st_pw = st_res.json()["initial_password"]
+
+    # Create 3 coding items in Question Bank across Easy (10m), Medium (20m), Hard (50m)
+    problems_to_add = [
+        {
+            "subject": "DSA",
+            "topic": "Strings",
+            "question_type": "coding",
+            "prompt": "Valid Anagram Practice",
+            "marks": 10,
+            "payload": {
+                "title": "Valid Anagram Practice",
+                "topic": "Strings",
+                "subtopic": "Hashing",
+                "difficulty": "Easy",
+                "description": "Check if two strings are anagrams.",
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "isAnagram",
+                    "returnType": "boolean",
+                    "params": [{"name": "s", "type": "String"}, {"name": "t", "type": "String"}],
+                },
+                "solution": "class Solution { public boolean isAnagram(String s, String t) { return true; } }",
+                "input_testcases": [
+                    {"label": "S1", "input": {"s": "ab", "t": "ba"}, "expected": True, "is_sample": True},
+                    {"label": "H1", "input": {"s": "ab", "t": "ac"}, "expected": False, "is_sample": False},
+                ],
+            },
+        },
+        {
+            "subject": "DSA",
+            "topic": "Strings",
+            "question_type": "coding",
+            "prompt": "Longest Substring Practice",
+            "marks": 15,
+            "payload": {
+                "title": "Longest Substring Practice",
+                "topic": "Strings",
+                "subtopic": "Sliding Window",
+                "difficulty": "Medium",
+                "description": "Longest substring without repeating characters.",
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "lengthOfLongestSubstring",
+                    "returnType": "int",
+                    "params": [{"name": "s", "type": "String"}],
+                },
+                "solution": "class Solution { public int lengthOfLongestSubstring(String s) { return 3; } }",
+                "input_testcases": [
+                    {"label": "S1", "input": {"s": "abcabcbb"}, "expected": 3, "is_sample": True},
+                ],
+            },
+        },
+        {
+            "subject": "DSA",
+            "topic": "Trees",
+            "question_type": "coding",
+            "prompt": "Serialize Binary Tree Practice",
+            "marks": 25,
+            "payload": {
+                "title": "Serialize Binary Tree Practice",
+                "topic": "Trees",
+                "subtopic": "BFS",
+                "difficulty": "Hard",
+                "description": "Traverse binary tree.",
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "maxDepth",
+                    "returnType": "int",
+                    "params": [{"name": "root", "type": "TreeNode"}],
+                },
+                "solution": "class Solution { public int maxDepth(TreeNode root) { return 0; } }",
+                "input_testcases": [
+                    {"label": "S1", "input": {"root": [3, 9, 20]}, "expected": 2, "is_sample": True},
+                ],
+            },
+        },
+    ]
+    created_ids = []
+    for item_body in problems_to_add:
+        r = client.post("/api/admin/question-bank", headers=admin_headers, json=item_body)
+        assert r.status_code == 201, r.text
+        created_ids.append(r.json()["id"])
+
+    st_auth = _login(client, "vikram.das@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+
+    # List all practice questions and inspect summary + difficulty timer defaults
+    all_list = client.get("/api/student/practice/questions", headers=st_headers)
+    assert all_list.status_code == 200, all_list.text
+    list_data = all_list.json()
+    assert list_data["summary"]["total"] >= 3
+    by_id = {q["id"]: q for q in list_data["questions"]}
+    assert by_id[created_ids[0]]["recommended_minutes"] == 10  # Easy -> 10m
+    assert by_id[created_ids[1]]["recommended_minutes"] == 20  # Medium -> 20m
+    assert by_id[created_ids[2]]["recommended_minutes"] == 50  # Hard -> 50m
+
+    # Filter by topic & subtopic
+    sub_filtered = client.get(
+        "/api/student/practice/questions?topic=Strings&subtopic=Sliding%20Window",
+        headers=st_headers,
+    ).json()
+    assert len(sub_filtered["questions"]) == 1
+    assert sub_filtered["questions"][0]["id"] == created_ids[1]
+
+    # Save draft on Easy problem -> marks as attempted
+    save_res = client.post(
+        f"/api/student/practice/questions/{created_ids[0]}/save",
+        headers=st_headers,
+        json={"code": "class Solution { /* typing */ }", "elapsed_seconds": 35},
+    )
+    assert save_res.status_code == 200, save_res.text
+    assert save_res.json()["status"] == "attempted"
+
+    # Partial submit (1/2 passed) -> stays attempted
+    part_sub = client.post(
+        f"/api/student/practice/questions/{created_ids[0]}/submit",
+        headers=st_headers,
+        json={"code": "class Solution { /* partial */ }", "passed_count": 1, "total_count": 2, "elapsed_seconds": 90},
+    )
+    assert part_sub.status_code == 200
+    assert part_sub.json()["status"] == "attempted"
+
+    # Full submit (2/2 passed) -> becomes solved
+    full_sub = client.post(
+        f"/api/student/practice/questions/{created_ids[0]}/submit",
+        headers=st_headers,
+        json={"code": "class Solution { /* solved */ }", "passed_count": 2, "total_count": 2, "elapsed_seconds": 145},
+    )
+    assert full_sub.status_code == 200
+    assert full_sub.json()["status"] == "solved"
+    assert full_sub.json()["best_elapsed_seconds"] == 145
+
+    # Verify status filter ("solved" / "unanswered") and topic stats
+    solved_list = client.get(
+        "/api/student/practice/questions?status_filter=solved&topic=Strings",
+        headers=st_headers,
+    ).json()
+    assert any(q["id"] == created_ids[0] for q in solved_list["questions"])
+    strings_topic = next(t for t in solved_list["topics"] if t["topic"] == "Strings")
+    assert strings_topic["easy_solved"] >= 1
+    assert strings_topic["medium_total"] >= 1
+
+    # Save draft on 2nd problem so profile shows both recent_solved and recent_attempted
+    client.post(
+        f"/api/student/practice/questions/{created_ids[1]}/save",
+        headers=st_headers,
+        json={"code": "class Solution { /* wip */ }", "elapsed_seconds": 15},
+    )
+
+    prof = client.get("/api/student/profile", headers=st_headers)
+    assert prof.status_code == 200, prof.text
+    prof_data = prof.json()
+    assert prof_data["student"]["email"] == "vikram.das@example.com"
+    assert prof_data["rank"] >= 1
+    assert prof_data["coding_summary"]["solved"] >= 1
+    assert prof_data["coding_summary"]["attempted"] >= 1
+    assert len(prof_data["heatmap"]) == 365
+    assert prof_data["heatmap_stats"]["active_days"] >= 1
+    assert "badges" not in prof_data
+    assert len(prof_data["recent_solved"]) >= 1
+    assert len(prof_data["recent_attempted"]) >= 1
+
+    # Verify student can edit their own profile name & phone
+    upd = client.patch(
+        "/api/student/profile",
+        headers=st_headers,
+        json={"name": "Vikramaditya Das", "phone": "+91 9999988888"},
+    )
+    assert upd.status_code == 200, upd.text
+    upd_data = upd.json()
+    assert upd_data["student"]["name"] == "Vikramaditya Das"
+    assert upd_data["student"]["phone"] == "+91 9999988888"
+
+    # Mark solved problem for Revisit (purple) -> persists in summary and stays sticky across re-submit
+    rev_res = client.patch(
+        f"/api/student/practice/questions/{created_ids[0]}/status",
+        headers=st_headers,
+        json={"status": "revisit"},
+    )
+    assert rev_res.status_code == 200, rev_res.text
+    assert rev_res.json()["status"] == "revisit"
+
+    revisit_list = client.get(
+        "/api/student/practice/questions?status_filter=revisit",
+        headers=st_headers,
+    )
+    assert revisit_list.status_code == 200
+    revisit_data = revisit_list.json()
+    assert revisit_data["summary"]["revisit"] >= 1
+    assert any(q["id"] == created_ids[0] for q in revisit_data["questions"])
+
+    # Re-submitting 100% AC while flagged Revisit keeps Revisit status sticky
+    sticky_sub = client.post(
+        f"/api/student/practice/questions/{created_ids[0]}/submit",
+        headers=st_headers,
+        json={"code": "class Solution { /* revisited */ }", "passed_count": 2, "total_count": 2, "elapsed_seconds": 120},
+    )
+    assert sticky_sub.status_code == 200
+    assert sticky_sub.json()["status"] == "revisit"
+    assert sticky_sub.json()["best_elapsed_seconds"] == 120
+
+    # Reset problem back to Unsolved ("unanswered") -> clears saved code & best progress
+    reset_res = client.patch(
+        f"/api/student/practice/questions/{created_ids[0]}/status",
+        headers=st_headers,
+        json={"status": "unanswered"},
+    )
+    assert reset_res.status_code == 200, reset_res.text
+    reset_data = reset_res.json()
+    assert reset_data["status"] == "unanswered"
+    assert reset_data["last_code"] is None
+    assert reset_data["best_passed_count"] == 0
+    assert reset_data["best_elapsed_seconds"] is None
+    assert reset_data["solved_at"] is None

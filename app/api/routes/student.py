@@ -7,11 +7,29 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import require_student
+from app.core.security import hash_password, verify_password
 from app.db.session import get_db
-from app.models.entities import Question, Quiz, QuizAssignment, QuizAttempt, User, ViolationLog
+from app.models.entities import (
+    CodingPracticeProgress,
+    Question,
+    QuestionBankItem,
+    Quiz,
+    QuizAssignment,
+    QuizAttempt,
+    User,
+    ViolationLog,
+)
 from app.schemas.student import (
     CheckAnswerRequest,
     CheckAnswerResponse,
+    CodingPracticeDetailOut,
+    CodingPracticeListResponse,
+    CodingPracticeProgressOut,
+    CodingPracticeQuestionSummaryOut,
+    CodingPracticeSaveRequest,
+    CodingPracticeStatusRequest,
+    CodingPracticeSubmitRequest,
+    CodingPracticeTopicStatsOut,
     RecordViolationRequest,
     RecordViolationResponse,
     SaveDraftAnswerRequest,
@@ -21,6 +39,9 @@ from app.schemas.student import (
     StudentAssignmentOut,
     StudentAttemptResultOut,
     StudentAttemptSummaryOut,
+    StudentProfileHeatmapDayOut,
+    StudentProfileResponse,
+    StudentProfileUpdateRequest,
     StudentQuestionTypeBreakdownOut,
     SubmitAttemptRequest,
     TimerPauseRequest,
@@ -809,6 +830,767 @@ def submit_attempt(
         submitted_at=_ensure_utc(attempt.submitted_at),
         graded_details=attempt.graded_details or [],
     )
+
+
+_DIFFICULTY_MINUTES = {"Easy": 10, "Medium": 20, "Hard": 50}
+
+
+def _extract_practice_meta(item: QuestionBankItem):
+    payload = item.payload or {}
+    topic = (str(item.topic or payload.get("topic") or "Java Coding").strip()) or "Java Coding"
+    raw_sub = str(payload.get("subtopic") or "").strip()
+    payload_topic = str(payload.get("topic") or "").strip()
+    if raw_sub:
+        subtopic = raw_sub
+    elif payload_topic and payload_topic != topic:
+        subtopic = payload_topic
+    elif item.subject and item.subject.strip() and item.subject.strip() != "Java Coding":
+        subtopic = item.subject.strip()
+    else:
+        subtopic = "Core"
+
+    difficulty = str(payload.get("difficulty") or "Medium").strip()
+    if difficulty not in _DIFFICULTY_MINUTES:
+        difficulty = "Medium"
+    title = str(payload.get("title") or item.prompt or f"Problem #{item.id}").strip()
+    tcs = payload.get("input_testcases") or []
+    sample_count = sum(1 for idx, tc in enumerate(tcs) if bool(tc.get("is_sample", idx < 2)))
+    return title, topic, subtopic, difficulty, _DIFFICULTY_MINUTES[difficulty], len(tcs), sample_count
+
+
+def _progress_to_out(bank_item_id: int, prog: Optional[CodingPracticeProgress]) -> CodingPracticeProgressOut:
+    if not prog:
+        return CodingPracticeProgressOut(bank_item_id=bank_item_id, status="unanswered")
+    return CodingPracticeProgressOut(
+        bank_item_id=bank_item_id,
+        status=prog.status,
+        best_passed_count=prog.best_passed_count or 0,
+        total_count=prog.total_count or 0,
+        last_code=prog.last_code,
+        attempts_count=prog.attempts_count or 0,
+        last_elapsed_seconds=prog.last_elapsed_seconds or 0,
+        best_elapsed_seconds=prog.best_elapsed_seconds,
+        solved_at=_ensure_utc(prog.solved_at),
+        updated_at=_ensure_utc(prog.updated_at),
+    )
+
+
+@router.get("/practice/questions", response_model=CodingPracticeListResponse)
+def list_coding_practice_questions(
+    difficulty: Optional[str] = None,
+    topic: Optional[str] = None,
+    subtopic: Optional[str] = None,
+    status_filter: Optional[str] = None,
+    search: Optional[str] = None,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    bank_items = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.question_type == "coding")
+        .order_by(QuestionBankItem.id.asc())
+        .all()
+    )
+    progress_rows = (
+        db.query(CodingPracticeProgress)
+        .filter(CodingPracticeProgress.student_id == student.id)
+        .all()
+    )
+    prog_by_item = {row.bank_item_id: row for row in progress_rows}
+
+    summary = {
+        "total": 0,
+        "solved": 0,
+        "attempted": 0,
+        "revisit": 0,
+        "unanswered": 0,
+        "easy_total": 0,
+        "easy_solved": 0,
+        "medium_total": 0,
+        "medium_solved": 0,
+        "hard_total": 0,
+        "hard_solved": 0,
+    }
+    topic_acc: Dict[str, Dict] = {}
+    all_topics: Set[str] = set()
+    all_subtopics: Set[str] = set()
+    all_rows: List[CodingPracticeQuestionSummaryOut] = []
+
+    for item in bank_items:
+        title, t_name, sub_name, diff, rec_mins, tc_count, s_count = _extract_practice_meta(item)
+        prog = prog_by_item.get(item.id)
+        st = prog.status if prog else "unanswered"
+
+        all_topics.add(t_name)
+        all_subtopics.add(sub_name)
+
+        summary["total"] += 1
+        if st == "solved":
+            summary["solved"] += 1
+        elif st == "revisit":
+            summary["revisit"] += 1
+        elif st == "attempted":
+            summary["attempted"] += 1
+        else:
+            summary["unanswered"] += 1
+
+        diff_key = diff.lower()
+        summary[f"{diff_key}_total"] += 1
+        if st == "solved":
+            summary[f"{diff_key}_solved"] += 1
+
+        if t_name not in topic_acc:
+            topic_acc[t_name] = {
+                "topic": t_name,
+                "total": 0,
+                "solved": 0,
+                "attempted": 0,
+                "revisit": 0,
+                "unanswered": 0,
+                "easy_total": 0,
+                "easy_solved": 0,
+                "medium_total": 0,
+                "medium_solved": 0,
+                "hard_total": 0,
+                "hard_solved": 0,
+                "subtopics": set(),
+            }
+        t_stat = topic_acc[t_name]
+        t_stat["total"] += 1
+        t_stat["subtopics"].add(sub_name)
+        if st == "solved":
+            t_stat["solved"] += 1
+        elif st == "revisit":
+            t_stat["revisit"] += 1
+        elif st == "attempted":
+            t_stat["attempted"] += 1
+        else:
+            t_stat["unanswered"] += 1
+        t_stat[f"{diff_key}_total"] += 1
+        if st == "solved":
+            t_stat[f"{diff_key}_solved"] += 1
+
+        all_rows.append(
+            CodingPracticeQuestionSummaryOut(
+                id=item.id,
+                title=title,
+                prompt=item.prompt,
+                subject=item.subject,
+                topic=t_name,
+                subtopic=sub_name,
+                difficulty=diff,
+                marks=float(item.marks),
+                recommended_minutes=rec_mins,
+                testcase_count=tc_count,
+                sample_count=s_count,
+                status=st,
+                best_passed_count=(prog.best_passed_count or 0) if prog else 0,
+                total_count=(prog.total_count or tc_count) if prog else tc_count,
+                attempts_count=(prog.attempts_count or 0) if prog else 0,
+                best_elapsed_seconds=prog.best_elapsed_seconds if prog else None,
+                last_elapsed_seconds=(prog.last_elapsed_seconds or 0) if prog else 0,
+                solved_at=_ensure_utc(prog.solved_at) if prog else None,
+                updated_at=_ensure_utc(prog.updated_at) if prog else None,
+            )
+        )
+
+    diff_filter = (difficulty or "").strip().lower()
+    topic_filter = (topic or "").strip().lower()
+    sub_filter = (subtopic or "").strip().lower()
+    st_filter = (status_filter or "").strip().lower()
+    search_q = (search or "").strip().lower()
+
+    filtered_rows = []
+    for row in all_rows:
+        if diff_filter and diff_filter != "all" and row.difficulty.lower() != diff_filter:
+            continue
+        if topic_filter and topic_filter != "all" and row.topic.lower() != topic_filter:
+            continue
+        if sub_filter and sub_filter != "all" and row.subtopic.lower() != sub_filter:
+            continue
+        if st_filter and st_filter != "all" and row.status.lower() != st_filter:
+            continue
+        if search_q and not (
+            search_q in row.title.lower()
+            or search_q in row.prompt.lower()
+            or search_q in row.topic.lower()
+            or search_q in row.subtopic.lower()
+        ):
+            continue
+        filtered_rows.append(row)
+
+    topics_out = [
+        CodingPracticeTopicStatsOut(
+            **{k: v for k, v in data.items() if k != "subtopics"},
+            subtopics=sorted(data["subtopics"]),
+        )
+        for data in sorted(topic_acc.values(), key=lambda x: x["topic"].lower())
+    ]
+
+    return CodingPracticeListResponse(
+        summary=summary,
+        topics=topics_out,
+        available_filters={
+            "topics": sorted(all_topics),
+            "subtopics": sorted(all_subtopics),
+            "difficulties": ["Easy", "Medium", "Hard"],
+        },
+        questions=filtered_rows,
+    )
+
+
+@router.get("/practice/questions/{bank_item_id}", response_model=CodingPracticeDetailOut)
+def get_coding_practice_question(
+    bank_item_id: int,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    item = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type == "coding")
+        .first()
+    )
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Coding practice question not found.")
+
+    prog = (
+        db.query(CodingPracticeProgress)
+        .filter(
+            CodingPracticeProgress.student_id == student.id,
+            CodingPracticeProgress.bank_item_id == bank_item_id,
+        )
+        .first()
+    )
+
+    _, topic, subtopic, diff, rec_mins, _, _ = _extract_practice_meta(item)
+    view = build_student_question_view(item)
+    return CodingPracticeDetailOut(
+        id=item.id,
+        subject=item.subject,
+        topic=topic,
+        subtopic=subtopic,
+        difficulty=diff,
+        recommended_minutes=rec_mins,
+        marks=float(item.marks),
+        prompt=item.prompt,
+        question_type="coding",
+        payload=view["payload"],
+        progress=_progress_to_out(item.id, prog),
+    )
+
+
+@router.post("/practice/questions/{bank_item_id}/save", response_model=CodingPracticeProgressOut)
+def save_coding_practice_draft(
+    bank_item_id: int,
+    payload: CodingPracticeSaveRequest,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    item = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type == "coding")
+        .first()
+    )
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Coding practice question not found.")
+
+    tc_count = len((item.payload or {}).get("input_testcases") or [])
+    prog = (
+        db.query(CodingPracticeProgress)
+        .filter(
+            CodingPracticeProgress.student_id == student.id,
+            CodingPracticeProgress.bank_item_id == bank_item_id,
+        )
+        .first()
+    )
+    if prog is None:
+        prog = CodingPracticeProgress(
+            student_id=student.id,
+            bank_item_id=bank_item_id,
+            status="attempted",
+            best_passed_count=0,
+            total_count=tc_count,
+            last_code=payload.code,
+            attempts_count=0,
+            last_elapsed_seconds=payload.elapsed_seconds,
+        )
+        db.add(prog)
+    else:
+        prog.last_code = payload.code
+        prog.last_elapsed_seconds = payload.elapsed_seconds
+        if prog.status == "unanswered":
+            prog.status = "attempted"
+        if not prog.total_count:
+            prog.total_count = tc_count
+
+    db.commit()
+    db.refresh(prog)
+    return _progress_to_out(bank_item_id, prog)
+
+
+@router.patch("/practice/questions/{bank_item_id}/status", response_model=CodingPracticeProgressOut)
+def update_coding_practice_status(
+    bank_item_id: int,
+    payload: CodingPracticeStatusRequest,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    item = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type == "coding")
+        .first()
+    )
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Coding practice question not found.")
+
+    tc_count = len((item.payload or {}).get("input_testcases") or [])
+    prog = (
+        db.query(CodingPracticeProgress)
+        .filter(
+            CodingPracticeProgress.student_id == student.id,
+            CodingPracticeProgress.bank_item_id == bank_item_id,
+        )
+        .first()
+    )
+    now = datetime.now(timezone.utc)
+
+    if prog is None:
+        if payload.status == "unanswered":
+            return CodingPracticeProgressOut(bank_item_id=bank_item_id, status="unanswered", total_count=tc_count)
+        prog = CodingPracticeProgress(
+            student_id=student.id,
+            bank_item_id=bank_item_id,
+            status=payload.status,
+            best_passed_count=tc_count if payload.status == "solved" else 0,
+            total_count=tc_count,
+            last_code=None,
+            attempts_count=0,
+            last_elapsed_seconds=0,
+            solved_at=now if payload.status == "solved" else None,
+        )
+        db.add(prog)
+    else:
+        prog.status = payload.status
+        if payload.status == "unanswered":
+            prog.last_code = None
+            prog.best_passed_count = 0
+            prog.last_elapsed_seconds = 0
+            prog.best_elapsed_seconds = None
+            prog.solved_at = None
+        elif payload.status == "solved" and prog.solved_at is None:
+            prog.solved_at = now
+        if not prog.total_count:
+            prog.total_count = tc_count
+
+    db.commit()
+    db.refresh(prog)
+    return _progress_to_out(bank_item_id, prog)
+
+
+
+@router.post("/practice/questions/{bank_item_id}/submit", response_model=CodingPracticeProgressOut)
+def submit_coding_practice_attempt(
+    bank_item_id: int,
+    payload: CodingPracticeSubmitRequest,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    item = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type == "coding")
+        .first()
+    )
+    if not item:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Coding practice question not found.")
+
+    actual_total = len((item.payload or {}).get("input_testcases") or [])
+    effective_total = payload.total_count or actual_total
+    clamped_passed = max(0, min(payload.passed_count, effective_total)) if effective_total > 0 else 0
+    is_solved_now = effective_total > 0 and clamped_passed >= effective_total
+    now = datetime.now(timezone.utc)
+
+    prog = (
+        db.query(CodingPracticeProgress)
+        .filter(
+            CodingPracticeProgress.student_id == student.id,
+            CodingPracticeProgress.bank_item_id == bank_item_id,
+        )
+        .first()
+    )
+    if prog is None:
+        prog = CodingPracticeProgress(
+            student_id=student.id,
+            bank_item_id=bank_item_id,
+            status="solved" if is_solved_now else "attempted",
+            best_passed_count=clamped_passed,
+            total_count=effective_total,
+            last_code=payload.code,
+            attempts_count=1,
+            last_elapsed_seconds=payload.elapsed_seconds,
+            best_elapsed_seconds=payload.elapsed_seconds if is_solved_now else None,
+            solved_at=now if is_solved_now else None,
+        )
+        db.add(prog)
+    else:
+        prog.attempts_count = (prog.attempts_count or 0) + 1
+        prog.last_code = payload.code
+        prog.last_elapsed_seconds = payload.elapsed_seconds
+        prog.total_count = effective_total
+        prog.best_passed_count = max(prog.best_passed_count or 0, clamped_passed)
+        if is_solved_now:
+            if prog.status != "revisit":
+                prog.status = "solved"
+            if prog.solved_at is None:
+                prog.solved_at = now
+            if prog.best_elapsed_seconds is None:
+                prog.best_elapsed_seconds = payload.elapsed_seconds
+            else:
+                prog.best_elapsed_seconds = min(prog.best_elapsed_seconds, payload.elapsed_seconds)
+        elif prog.status == "unanswered":
+            prog.status = "attempted"
+
+    db.commit()
+    db.refresh(prog)
+    return _progress_to_out(bank_item_id, prog)
+
+
+@router.get("/profile", response_model=StudentProfileResponse)
+def get_my_profile(
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    bank_items = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.question_type == "coding")
+        .order_by(QuestionBankItem.id.asc())
+        .all()
+    )
+    progress_rows = (
+        db.query(CodingPracticeProgress)
+        .filter(CodingPracticeProgress.student_id == student.id)
+        .all()
+    )
+    prog_by_item = {row.bank_item_id: row for row in progress_rows}
+
+    # Build coding stats + topic breakdown
+    coding_summary = {
+        "total": 0,
+        "solved": 0,
+        "attempted": 0,
+        "revisit": 0,
+        "unanswered": 0,
+        "easy_total": 0,
+        "easy_solved": 0,
+        "medium_total": 0,
+        "medium_solved": 0,
+        "hard_total": 0,
+        "hard_solved": 0,
+    }
+    topic_acc: Dict[str, Dict] = {}
+    recent_solved_rows: List[CodingPracticeQuestionSummaryOut] = []
+    recent_attempted_rows: List[CodingPracticeQuestionSummaryOut] = []
+    fastest_solve: Optional[int] = None
+
+    for item in bank_items:
+        title, t_name, sub_name, diff, rec_mins, tc_count, s_count = _extract_practice_meta(item)
+        prog = prog_by_item.get(item.id)
+        st = prog.status if prog else "unanswered"
+
+        coding_summary["total"] += 1
+        diff_key = diff.lower()
+        coding_summary[f"{diff_key}_total"] += 1
+        if st == "solved":
+            coding_summary["solved"] += 1
+            coding_summary[f"{diff_key}_solved"] += 1
+            if prog and prog.best_elapsed_seconds is not None:
+                fastest_solve = (
+                    prog.best_elapsed_seconds
+                    if fastest_solve is None
+                    else min(fastest_solve, prog.best_elapsed_seconds)
+                )
+        elif st == "revisit":
+            coding_summary["revisit"] += 1
+        elif st == "attempted":
+            coding_summary["attempted"] += 1
+        else:
+            coding_summary["unanswered"] += 1
+
+        if t_name not in topic_acc:
+            topic_acc[t_name] = {
+                "topic": t_name,
+                "total": 0,
+                "solved": 0,
+                "attempted": 0,
+                "revisit": 0,
+                "unanswered": 0,
+                "easy_total": 0,
+                "easy_solved": 0,
+                "medium_total": 0,
+                "medium_solved": 0,
+                "hard_total": 0,
+                "hard_solved": 0,
+                "subtopics": [],
+            }
+        t_stat = topic_acc[t_name]
+        t_stat["total"] += 1
+        t_stat[f"{diff_key}_total"] += 1
+        if st == "solved":
+            t_stat["solved"] += 1
+            t_stat[f"{diff_key}_solved"] += 1
+        elif st == "revisit":
+            t_stat["revisit"] += 1
+        elif st == "attempted":
+            t_stat["attempted"] += 1
+        else:
+            t_stat["unanswered"] += 1
+
+        summary_row = CodingPracticeQuestionSummaryOut(
+            id=item.id,
+            title=title,
+            prompt=item.prompt,
+            subject=item.subject,
+            topic=t_name,
+            subtopic=sub_name,
+            difficulty=diff,
+            marks=float(item.marks),
+            recommended_minutes=rec_mins,
+            testcase_count=tc_count,
+            sample_count=s_count,
+            status=st,
+            best_passed_count=(prog.best_passed_count or 0) if prog else 0,
+            total_count=(prog.total_count or tc_count) if prog else tc_count,
+            attempts_count=(prog.attempts_count or 0) if prog else 0,
+            best_elapsed_seconds=prog.best_elapsed_seconds if prog else None,
+            last_elapsed_seconds=(prog.last_elapsed_seconds or 0) if prog else 0,
+            solved_at=_ensure_utc(prog.solved_at) if prog else None,
+            updated_at=_ensure_utc(prog.updated_at) if prog else None,
+        )
+        if st == "solved":
+            recent_solved_rows.append(summary_row)
+        elif st == "attempted":
+            recent_attempted_rows.append(summary_row)
+
+    recent_solved_rows.sort(
+        key=lambda r: (r.solved_at or r.updated_at or datetime.min.replace(tzinfo=timezone.utc)),
+        reverse=True,
+    )
+    recent_attempted_rows.sort(
+        key=lambda r: (r.updated_at or datetime.min.replace(tzinfo=timezone.utc)),
+        reverse=True,
+    )
+
+    # Quiz history & summary for this student
+    completed_attempts = (
+        db.query(QuizAttempt)
+        .options(selectinload(QuizAttempt.quiz))
+        .filter(QuizAttempt.student_id == student.id, QuizAttempt.status != "in_progress")
+        .order_by(QuizAttempt.submitted_at.desc())
+        .all()
+    )
+    passed_attempts = sum(1 for a in completed_attempts if a.passed)
+    avg_quiz_pct = (
+        round(
+            sum(float(a.percentage or 0.0) for a in completed_attempts) / len(completed_attempts),
+            2,
+        )
+        if completed_attempts
+        else 0.0
+    )
+    best_quiz_pct = (
+        round(max(float(a.percentage or 0.0) for a in completed_attempts), 2)
+        if completed_attempts
+        else 0.0
+    )
+    unique_quizzes = len({a.quiz_id for a in completed_attempts})
+
+    recent_quizzes_out = []
+    for att in completed_attempts[:15]:
+        started = _ensure_utc(att.started_at)
+        submitted = _ensure_utc(att.submitted_at) or started
+        details = att.graded_details or []
+        correct_in_att = sum(1 for d in details if isinstance(d, dict) and d.get("is_correct"))
+        recent_quizzes_out.append(
+            StudentAllResultsAttemptOut(
+                attempt_id=att.id,
+                assignment_id=att.assignment_id,
+                quiz_id=att.quiz_id,
+                quiz_title=att.quiz.title if att.quiz else f"Quiz #{att.quiz_id}",
+                attempt_number=att.attempt_number or 1,
+                max_attempts=(att.quiz.max_attempts or 1) if att.quiz else 1,
+                status=att.status,
+                score=att.score or 0.0,
+                max_score=att.max_score,
+                percentage=att.percentage or 0.0,
+                passed=bool(att.passed),
+                violation_count=att.violation_count,
+                max_violations=att.quiz.max_violations if att.quiz else 3,
+                correct_count=correct_in_att,
+                total_questions=len(details),
+                duration_seconds=max(0, int((submitted - started).total_seconds())),
+                started_at=started,
+                submitted_at=submitted,
+            )
+        )
+
+    # Leaderboard rank across all active students
+    all_students = db.query(User.id).filter(User.role == "student", User.is_active == True).all()  # noqa: E712
+    student_ids = [row[0] for row in all_students]
+    if student.id not in student_ids:
+        student_ids.append(student.id)
+
+    solved_counts_by_student: Dict[int, int] = defaultdict(int)
+    for sid, cnt in (
+        db.query(CodingPracticeProgress.student_id, CodingPracticeProgress.id)
+        .filter(CodingPracticeProgress.status == "solved")
+        .all()
+    ):
+        solved_counts_by_student[sid] += 1
+
+    quiz_pcts_by_student: Dict[int, List[float]] = defaultdict(list)
+    for sid, pct in (
+        db.query(QuizAttempt.student_id, QuizAttempt.percentage)
+        .filter(QuizAttempt.status != "in_progress")
+        .all()
+    ):
+        if pct is not None:
+            quiz_pcts_by_student[sid].append(float(pct))
+
+    ranked = sorted(
+        student_ids,
+        key=lambda sid: (
+            solved_counts_by_student.get(sid, 0),
+            round(
+                sum(quiz_pcts_by_student.get(sid, [])) / len(quiz_pcts_by_student[sid]),
+                2,
+            )
+            if quiz_pcts_by_student.get(sid)
+            else 0.0,
+            -sid,
+        ),
+        reverse=True,
+    )
+    my_rank = ranked.index(student.id) + 1 if student.id in ranked else 1
+
+    # 365-Day Activity Heatmap from actual coding practice & quiz attempt timestamps
+    daily_counts: Dict[str, int] = defaultdict(int)
+    for prog in progress_rows:
+        dt = _ensure_utc(prog.solved_at) or _ensure_utc(prog.updated_at) or _ensure_utc(prog.created_at)
+        if dt is not None:
+            day_key = dt.date().isoformat()
+            daily_counts[day_key] += max(1, prog.attempts_count or 1)
+    for att in completed_attempts:
+        dt = _ensure_utc(att.submitted_at) or _ensure_utc(att.started_at)
+        if dt is not None:
+            daily_counts[dt.date().isoformat()] += 1
+
+    today = datetime.now(timezone.utc).date()
+    start_day = today - timedelta(days=364)
+    heatmap: List[StudentProfileHeatmapDayOut] = []
+    total_submissions_year = 0
+    active_days = 0
+    max_streak = 0
+    running_streak = 0
+
+    for offset in range(365):
+        day = start_day + timedelta(days=offset)
+        iso = day.isoformat()
+        cnt = daily_counts.get(iso, 0)
+        heatmap.append(StudentProfileHeatmapDayOut(date=iso, count=cnt))
+        if cnt > 0:
+            total_submissions_year += cnt
+            active_days += 1
+            running_streak += 1
+            if running_streak > max_streak:
+                max_streak = running_streak
+        else:
+            running_streak = 0
+
+    current_streak = 0
+    for offset in range(364, -1, -1):
+        day = start_day + timedelta(days=offset)
+        if daily_counts.get(day.isoformat(), 0) > 0:
+            current_streak += 1
+        elif offset == 364:
+            # Allow unbroken streak through yesterday if today has no submissions yet
+            continue
+        else:
+            break
+
+    topic_breakdown = [
+        CodingPracticeTopicStatsOut(**data)
+        for data in sorted(topic_acc.values(), key=lambda x: (-x["solved"], x["topic"].lower()))
+    ]
+
+    return StudentProfileResponse(
+        student={
+            "id": student.id,
+            "name": student.name,
+            "email": student.email,
+            "phone": student.phone,
+            "created_at": _ensure_utc(student.created_at),
+        },
+        rank=my_rank,
+        total_students=len(student_ids),
+        coding_summary=coding_summary,
+        quiz_summary={
+            "total_quizzes_attended": unique_quizzes,
+            "total_attempts": len(completed_attempts),
+            "passed_attempts": passed_attempts,
+            "average_percentage": avg_quiz_pct,
+            "best_percentage": best_quiz_pct,
+        },
+        topic_breakdown=topic_breakdown,
+        heatmap=heatmap,
+        heatmap_stats={
+            "total_submissions_year": total_submissions_year,
+            "active_days": active_days,
+            "max_streak": max_streak,
+            "current_streak": current_streak,
+        },
+        recent_solved=recent_solved_rows[:15],
+        recent_attempted=recent_attempted_rows[:15],
+        recent_quizzes=recent_quizzes_out,
+    )
+
+
+@router.patch("/profile", response_model=StudentProfileResponse)
+def update_my_profile(
+    payload: StudentProfileUpdateRequest,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    cleaned_name = payload.name.strip()
+    if len(cleaned_name) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Full name must be at least 2 characters.",
+        )
+
+    cleaned_phone = payload.phone.strip() if payload.phone else None
+    if cleaned_phone and len(cleaned_phone) < 7:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Phone number must be at least 7 digits.",
+        )
+
+    if payload.new_password:
+        if not payload.current_password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Please enter your current password to set a new password.",
+            )
+        if not verify_password(payload.current_password, student.password_hash):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Current password is incorrect.",
+            )
+        student.password_hash = hash_password(payload.new_password)
+
+    student.name = cleaned_name
+    student.phone = cleaned_phone
+    db.commit()
+    db.refresh(student)
+    return get_my_profile(student=student, db=db)
 
 
 @router.get("/attempts/{attempt_id}/result", response_model=StudentAttemptResultOut)

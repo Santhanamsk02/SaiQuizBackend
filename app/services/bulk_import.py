@@ -10,7 +10,7 @@ from xml.sax.saxutils import escape as xml_escape
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 
-from app.schemas.admin import _build_default_java_starter, validate_and_normalize_question_payload
+from app.schemas.admin import _build_default_java_starter, normalize_java_type, validate_and_normalize_question_payload
 
 TEMPLATE_HEADERS = [
     "subject",
@@ -289,7 +289,31 @@ def _split_top_level(text: str, delimiter: str = ",") -> List[str]:
     return parts
 
 
+def _split_java_params(raw_params: str) -> List[str]:
+    """Split Java method parameter declarations at commas outside generic brackets <>."""
+    parts: List[str] = []
+    buf: List[str] = []
+    angle_depth = 0
+    for ch in raw_params:
+        if ch == "<":
+            angle_depth += 1
+        elif ch == ">":
+            angle_depth = max(0, angle_depth - 1)
+        elif ch == "," and angle_depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def _coerce_java_typed_value(raw_val: str, java_type: str) -> Any:
+    java_type = normalize_java_type(java_type)
     text = raw_val.strip()
     if java_type == "void":
         return None
@@ -311,9 +335,22 @@ def _coerce_java_typed_value(raw_val: str, java_type: str) -> Any:
         return int(text)
     if java_type == "double":
         return float(text)
-    if java_type.endswith("[]"):
+    if java_type.endswith("[]") or java_type.startswith(("List<", "Set<")) or java_type in {"ListNode", "TreeNode", "Node"}:
+        if not text:
+            return []
+        if text.lower() == "null":
+            return None
         normalized = text if text.startswith("[") else f"[{text}]"
         return json.loads(normalized)
+    if java_type.startswith("Map<"):
+        if not text:
+            return {}
+        if text.lower() == "null":
+            return None
+        loaded = json.loads(text)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Expected JSON object for {java_type}, got '{raw_val}'.")
+        return loaded
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -423,23 +460,27 @@ def _parse_method_definition(raw: str, starter_override: str = "") -> Dict[str, 
             class_name = extra.split("=", 1)[1].strip() or "Solution"
         elif low.startswith("comparison="):
             comparison = extra.split("=", 1)[1].strip() or "exact"
-        elif low in {"exact", "unordered_int_array"}:
+        elif low in {"exact", "unordered_int_array", "unordered"}:
             comparison = low
 
-    m = re.match(r"^(?:public\s+)?([A-Za-z0-9_\[\]]+)\s+([A-Za-z0-9_]+)\s*\(([^)]*)\)", sig_part)
+    m = re.match(r"^(?:public\s+)?(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*$", sig_part)
     if not m:
         raise ValueError(
-            f"Invalid method_definition '{sig_part}'. Expected JSON or Java signature like 'int[] twoSum(int[] nums, int target)'."
+            f"Invalid method_definition '{sig_part}'. Expected JSON or Java signature like 'List<List<Integer>> levelOrder(TreeNode root)'."
         )
 
-    return_type, method_name, raw_params = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+    return_type, method_name, raw_params = (
+        normalize_java_type(m.group(1)),
+        m.group(2).strip(),
+        m.group(3).strip(),
+    )
     params: List[Dict[str, str]] = []
     if raw_params:
-        for prm in raw_params.split(","):
-            tokens = prm.strip().split()
-            if len(tokens) != 2:
+        for prm in _split_java_params(raw_params):
+            pm = re.match(r"^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$", prm.strip())
+            if not pm:
                 raise ValueError(f"Invalid method parameter '{prm}' in '{sig_part}'. Expected '<Type> <name>'.")
-            params.append({"type": tokens[0].strip(), "name": tokens[1].strip()})
+            params.append({"type": normalize_java_type(pm.group(1)), "name": pm.group(2).strip()})
 
     method_def: Dict[str, Any] = {
         "className": class_name,
@@ -631,6 +672,7 @@ def _parse_row_dict(
                     "title": title,
                     "description": description,
                     "topic": topic,
+                    "subtopic": (norm_row.get("subtopic") or norm_row.get("sub_topic") or "").strip(),
                     "difficulty": difficulty,
                     "hint": hint,
                     "constraints": constraints,

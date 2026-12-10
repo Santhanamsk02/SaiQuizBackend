@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -175,3 +175,118 @@ class StudentAllResultsResponse(BaseModel):
     summary: Dict[str, Any]
     by_question_type: List[StudentQuestionTypeBreakdownOut]
     attempts: List[StudentAllResultsAttemptOut]
+
+
+# --- Coding Practice Module ---
+class CodingPracticeTopicStatsOut(BaseModel):
+    topic: str
+    total: int
+    solved: int
+    attempted: int
+    revisit: int = 0
+    unanswered: int
+    easy_total: int
+    easy_solved: int
+    medium_total: int
+    medium_solved: int
+    hard_total: int
+    hard_solved: int
+    subtopics: List[str] = Field(default_factory=list)
+
+
+class CodingPracticeQuestionSummaryOut(BaseModel):
+    id: int
+    title: str
+    prompt: str
+    subject: str
+    topic: str
+    subtopic: str
+    difficulty: str
+    marks: float
+    recommended_minutes: int
+    testcase_count: int
+    sample_count: int
+    status: str  # "unanswered" | "attempted" | "solved"
+    best_passed_count: int = 0
+    total_count: int = 0
+    attempts_count: int = 0
+    best_elapsed_seconds: Optional[int] = None
+    last_elapsed_seconds: int = 0
+    solved_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class CodingPracticeListResponse(BaseModel):
+    summary: Dict[str, int]
+    topics: List[CodingPracticeTopicStatsOut]
+    available_filters: Dict[str, List[str]]
+    questions: List[CodingPracticeQuestionSummaryOut]
+
+
+class CodingPracticeProgressOut(BaseModel):
+    bank_item_id: int
+    status: str
+    best_passed_count: int = 0
+    total_count: int = 0
+    last_code: Optional[str] = None
+    attempts_count: int = 0
+    last_elapsed_seconds: int = 0
+    best_elapsed_seconds: Optional[int] = None
+    solved_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class CodingPracticeDetailOut(BaseModel):
+    id: int
+    subject: str
+    topic: str
+    subtopic: str
+    difficulty: str
+    recommended_minutes: int
+    marks: float
+    prompt: str
+    question_type: str = "coding"
+    payload: Dict[str, Any]
+    progress: CodingPracticeProgressOut
+
+
+class CodingPracticeSaveRequest(BaseModel):
+    code: str
+    elapsed_seconds: int = Field(default=0, ge=0)
+
+
+class CodingPracticeSubmitRequest(BaseModel):
+    code: str
+    passed_count: int = Field(default=0, ge=0)
+    total_count: int = Field(default=0, ge=0)
+    elapsed_seconds: int = Field(default=0, ge=0)
+
+
+class CodingPracticeStatusRequest(BaseModel):
+    status: Literal["unanswered", "attempted", "solved", "revisit"]
+
+
+class StudentProfileHeatmapDayOut(BaseModel):
+    date: str
+    count: int
+
+
+class StudentProfileUpdateRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=150)
+    phone: Optional[str] = Field(default=None, max_length=25)
+    current_password: Optional[str] = Field(default=None, max_length=128)
+    new_password: Optional[str] = Field(default=None, min_length=6, max_length=128)
+
+
+class StudentProfileResponse(BaseModel):
+    student: Dict[str, Any]
+    rank: int
+    total_students: int
+    coding_summary: Dict[str, int]
+    quiz_summary: Dict[str, Any]
+    topic_breakdown: List[CodingPracticeTopicStatsOut]
+    heatmap: List[StudentProfileHeatmapDayOut]
+    heatmap_stats: Dict[str, int]
+    recent_solved: List[CodingPracticeQuestionSummaryOut]
+    recent_attempted: List[CodingPracticeQuestionSummaryOut]
+    recent_quizzes: List[StudentAllResultsAttemptOut]
