@@ -85,6 +85,38 @@ def build_student_question_view(
             "test_cases": sanitized_tests,
             "reference_solution": payload.get("solution") or "",
         }
+    elif q_type == "sql":
+        raw_inputs = payload.get("input_testcases", [])
+        sanitized_tests = [
+            {
+                "label": tc.get("label") or f"Dataset {idx + 1}",
+                "seed_sql": tc.get("seed_sql") or tc.get("seedSql") or "",
+                "use_predefined_seed": bool(tc.get("use_predefined_seed", False)),
+                "schema_sql": tc.get("schema_sql") or tc.get("schemaSql") or "",
+                "order_sensitive": tc.get("order_sensitive"),
+                "expected": tc.get("expected"),
+                "is_sample": bool(tc.get("is_sample", idx < 2)),
+            }
+            for idx, tc in enumerate(raw_inputs)
+        ]
+        view_payload = {
+            "title": payload.get("title") or question.prompt,
+            "description": payload.get("description") or question.prompt,
+            "topic": payload.get("topic") or "SQL",
+            "difficulty": payload.get("difficulty") or "Medium",
+            "hint": payload.get("hint") or "",
+            "constraints": payload.get("constraints") or [],
+            "example_testcases": payload.get("example_testcases") or [],
+            "database_key": payload.get("database_key") or "",
+            "database_name": payload.get("database_name") or "",
+            "schema_sql": payload.get("schema_sql") or "",
+            "dialect": payload.get("dialect") or "postgresql",
+            "order_sensitive": bool(payload.get("order_sensitive", False)),
+            "verification_query": payload.get("verification_query") or "",
+            "starter_code": payload.get("starter_code") or "-- Write your PostgreSQL query below\n",
+            "test_cases": sanitized_tests,
+            "reference_solution": payload.get("solution") or "",
+        }
 
     result: Dict[str, Any] = {
         "id": question.id,
@@ -173,7 +205,7 @@ def grade_question(question, student_answer: Any) -> Dict[str, Any]:
         else:
             student_answer_display = None
 
-    elif q_type == "coding":
+    elif q_type in {"coding", "sql"}:
         input_testcases = payload.get("input_testcases", [])
         total_cases = len(input_testcases)
         correct_answer_display = payload.get("solution", "")

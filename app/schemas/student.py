@@ -197,6 +197,7 @@ class CodingPracticeTopicStatsOut(BaseModel):
 
 class CodingPracticeQuestionSummaryOut(BaseModel):
     id: int
+    question_type: str = "coding"
     title: str
     prompt: str
     subject: str
@@ -207,6 +208,8 @@ class CodingPracticeQuestionSummaryOut(BaseModel):
     recommended_minutes: int
     testcase_count: int
     sample_count: int
+    database_key: str = ""
+    database_name: str = ""
     status: str  # "unanswered" | "attempted" | "solved"
     best_passed_count: int = 0
     total_count: int = 0

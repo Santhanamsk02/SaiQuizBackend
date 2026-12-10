@@ -303,7 +303,7 @@ def test_question_bank_excel_csv_upload_and_multi_attempt_random_subset(client: 
         },
     )
     assert upload_res.status_code == 201, upload_res.text
-    assert upload_res.json()["imported_count"] == 8
+    assert upload_res.json()["imported_count"] == 10
 
     # 3. Also upload CSV to Question Bank under another Subject/Topic
     csv_content = (
@@ -743,7 +743,12 @@ def test_bulk_upload_coding_templates_xlsx_csv_docx(client):
     )
     assert up_docx.status_code == 201, up_docx.text
     docx_data = up_docx.json()
-    assert docx_data["imported_count"] == 5
+    assert docx_data["imported_count"] == 7
+    predef_sql_docx = next(
+        i for i in docx_data["items"] if i["question_type"] == "sql" and i["payload"].get("database_key") == "student_management"
+    )
+    assert predef_sql_docx["payload"]["database_name"] == "Student Management Database"
+    assert predef_sql_docx["payload"]["input_testcases"][0]["use_predefined_seed"] is True
     coding_item = next(
         i for i in docx_data["items"] if i["question_type"] == "coding" and i["payload"]["title"] == "Two Sum"
     )
@@ -774,14 +779,19 @@ def test_bulk_upload_coding_templates_xlsx_csv_docx(client):
     )
     assert up_xlsx.status_code == 200, up_xlsx.text
     xlsx_parsed = up_xlsx.json()
-    assert xlsx_parsed["count"] == 8
+    assert xlsx_parsed["count"] == 10
+    predef_sql_xlsx = next(
+        q for q in xlsx_parsed["questions"] if q["question_type"] == "sql" and q["payload"].get("database_key") == "student_management"
+    )
+    assert predef_sql_xlsx["payload"]["schema_sql"] == ""
+    assert predef_sql_xlsx["payload"]["input_testcases"][0]["use_predefined_seed"] is True
     xlsx_coding = next(
         q for q in xlsx_parsed["questions"] if q["question_type"] == "coding" and q["payload"]["title"] == "Two Sum"
     )
     assert xlsx_coding["bank_item_id"] is not None
     assert len(xlsx_coding["payload"]["input_testcases"]) == 3
 
-    # 4. Upload .csv sample via parse-upload -> parses all 8 rows including coding cleanly
+    # 4. Upload .csv sample via parse-upload -> parses all 10 rows including predefined DB + custom sql cleanly
     up_csv = client.post(
         "/api/admin/questions/parse-upload",
         headers=admin_headers,
@@ -789,7 +799,7 @@ def test_bulk_upload_coding_templates_xlsx_csv_docx(client):
         files={"file": ("questions_sample.csv", csv_res.content, "text/csv")},
     )
     assert up_csv.status_code == 200, up_csv.text
-    assert up_csv.json()["count"] == 8
+    assert up_csv.json()["count"] == 10
 
 
 def test_coding_show_answer_returns_only_failing_testcases(client):
@@ -2193,6 +2203,67 @@ def test_sample_templates_include_and_parse_treenode_listnode_nested_lists(clien
         "Reverse Linked List",
         "Group Anagrams",
     }.issubset(docx_coding_titles)
+    docx_sql = [
+        item for item in docx_up.json()["items"] if item["question_type"] == "sql"
+    ]
+    assert len(docx_sql) == 2
+    assert any(item["payload"].get("database_key") == "student_management" for item in docx_sql)
+    assert any(
+        "FOREIGN KEY" in item["payload"]["schema_sql"].upper()
+        or "REFERENCES" in item["payload"]["schema_sql"].upper()
+        for item in docx_sql
+    )
+    assert len(docx_sql[0]["payload"]["input_testcases"]) == 1
+    assert len(docx_sql[1]["payload"]["input_testcases"]) == 3
+    assert len(xlsx_up.json()["items"]) == 10
+    assert len(docx_up.json()["items"]) == 7
+
+    # 3. Verify complete Predefined SQL Schema documentation in both .xlsx and .docx templates
+    import io
+    import zipfile
+    import xml.etree.ElementTree as ET
+    from openpyxl import load_workbook
+
+    wb = load_workbook(io.BytesIO(xlsx_dl.content))
+    assert "Predefined SQL Schemas" in wb.sheetnames
+    schema_ws = wb["Predefined SQL Schemas"]
+    xlsx_schema_text = "\n".join(
+        " | ".join(str(cell) for cell in row if cell is not None)
+        for row in schema_ws.iter_rows(values_only=True)
+    )
+    for expected_token in (
+        "student_management",
+        "employee_management",
+        "ecommerce",
+        "hospital",
+        "banking",
+        "UNIQUE (student_id, course_id)",
+        "UNIQUE (emp_id, project_id)",
+        "CHECK (max_salary >= min_salary)",
+        "employees(emp_id) ON DELETE SET NULL",
+        "loan_payments",
+    ):
+        assert expected_token in xlsx_schema_text, f"Missing {expected_token} in xlsx schema sheet"
+
+    with zipfile.ZipFile(io.BytesIO(docx_dl.content)) as zf:
+        doc_root = ET.fromstring(zf.read("word/document.xml"))
+    w_ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    doc_tables = doc_root.findall(".//w:tbl", w_ns)
+    assert len(doc_tables) == 5
+    docx_full_text = "".join(doc_root.itertext())
+    for expected_token in (
+        "student_management",
+        "employee_management",
+        "ecommerce",
+        "hospital",
+        "banking",
+        "UNIQUE (student_id, course_id)",
+        "UNIQUE (emp_id, project_id)",
+        "CHECK (max_salary >= min_salary)",
+        "employees(emp_id) ON DELETE SET NULL",
+        "loan_payments",
+    ):
+        assert expected_token in docx_full_text, f"Missing {expected_token} in docx document"
 
 
 def test_arbitrary_unrestricted_java_types_supported(client: TestClient):
@@ -2271,3 +2342,305 @@ def test_arbitrary_unrestricted_java_types_supported(client: TestClient):
         },
     )
     assert bad.status_code in (400, 422)
+
+
+def test_sql_multitable_fk_constraints_grading_and_practice(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # 1. Admin creates a student & a multi-table FK SQL quiz with show_answer=True
+    stu_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "SQL Learner", "email": "sqllearner@example.com", "phone": "9988776655"},
+    )
+    assert stu_res.status_code == 201, stu_res.text
+    student_id = stu_res.json()["student"]["id"]
+    student_pw = stu_res.json()["initial_password"]
+
+    sql_payload = {
+        "title": "Department Headcount with Foreign Keys",
+        "topic": "Multi-Table JOIN",
+        "difficulty": "Medium",
+        "description": "Report dept_name and emp_count ordered by dept_name ASC.",
+        "hint": "Use LEFT JOIN departments to employees.",
+        "constraints": ["employees.dept_id references departments(id)"],
+        "schema_sql": (
+            "CREATE TABLE departments (id INT PRIMARY KEY, dept_name VARCHAR(60) UNIQUE NOT NULL);\n"
+            "CREATE TABLE employees (id INT PRIMARY KEY, name VARCHAR(60) NOT NULL, "
+            "dept_id INT NOT NULL REFERENCES departments(id) ON DELETE CASCADE);"
+        ),
+        "order_sensitive": True,
+        "starter_code": "SELECT d.dept_name, COUNT(e.id) AS emp_count FROM departments d;",
+        "solution": (
+            "SELECT d.dept_name, COUNT(e.id) AS emp_count "
+            "FROM departments d LEFT JOIN employees e ON e.dept_id = d.id "
+            "GROUP BY d.id, d.dept_name ORDER BY d.dept_name ASC;"
+        ),
+        "example_testcases": [
+            {"input": "departments=[(1,'Eng')], employees=[(1,'A',1)]", "output": "[('Eng', 1)]"}
+        ],
+        "input_testcases": [
+            {
+                "label": "Sample 1",
+                "seed_sql": "INSERT INTO departments VALUES (1, 'Engineering'); INSERT INTO employees VALUES (10, 'Alice', 1);",
+                "is_sample": True,
+            },
+            {
+                "label": "Hidden Empty Dept",
+                "seed_sql": "INSERT INTO departments VALUES (1, 'Eng'), (2, 'Legal'); INSERT INTO employees VALUES (10, 'Alice', 1);",
+                "is_sample": False,
+            },
+        ],
+    }
+
+    quiz_res = client.post(
+        "/api/admin/quizzes",
+        headers=admin_headers,
+        json={
+            "title": "PostgreSQL Assessment",
+            "duration_minutes": 30,
+            "passing_percentage": 50,
+            "max_violations": 3,
+            "show_answer": True,
+            "sections": [
+                {"id": "sec-sql", "title": "SQL Queries", "allowed_types": ["sql"], "questions_to_ask": 1}
+            ],
+            "questions": [
+                {
+                    "section_id": "sec-sql",
+                    "question_type": "sql",
+                    "prompt": "Department Headcount with Foreign Keys",
+                    "marks": 10,
+                    "payload": sql_payload,
+                }
+            ],
+        },
+    )
+    assert quiz_res.status_code == 201, quiz_res.text
+    quiz_id = quiz_res.json()["id"]
+
+    # Auto-synced to Question Bank as question_type="sql"
+    qb_res = client.get("/api/admin/question-bank?question_type=sql", headers=admin_headers)
+    assert qb_res.status_code == 200
+    assert qb_res.json()["total_count"] >= 1
+    sql_bank_item = next(
+        it for it in qb_res.json()["items"] if it["payload"].get("title") == sql_payload["title"]
+    )
+    sql_bank_id = sql_bank_item["id"]
+
+    assign_res = client.post(
+        f"/api/admin/quizzes/{quiz_id}/assign",
+        headers=admin_headers,
+        json={"student_ids": [student_id]},
+    )
+    assert assign_res.status_code == 200, assign_res.text
+    assignment_id = assign_res.json()["created"][0]["id"]
+
+    # 2. Student logs in, views Practice Arena (includes sql problem!), and attends exam
+    st_auth = _login(client, "sqllearner@example.com", student_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+
+    practice_list = client.get("/api/student/practice/questions", headers=st_headers)
+    assert practice_list.status_code == 200
+    assert any(q["id"] == sql_bank_id and q["question_type"] == "sql" for q in practice_list.json()["questions"])
+
+    practice_detail = client.get(f"/api/student/practice/questions/{sql_bank_id}", headers=st_headers)
+    assert practice_detail.status_code == 200
+    assert practice_detail.json()["question_type"] == "sql"
+    assert "REFERENCES departments(id)" in practice_detail.json()["payload"]["schema_sql"]
+
+    att = client.post(f"/api/student/assignments/{assignment_id}/start", headers=st_headers)
+    assert att.status_code == 200
+    att_data = att.json()
+    q_view = att_data["questions"][0]
+    assert q_view["question_type"] == "sql"
+    assert "CREATE TABLE employees" in q_view["payload"]["schema_sql"]
+    assert q_view["payload"]["reference_solution"] == sql_payload["solution"]
+
+    # 3. Check-answer in show_answer mode keeps code unlocked & returns only failing dataset info
+    chk = client.post(
+        f"/api/student/attempts/{att_data['attempt_id']}/check-answer",
+        headers=st_headers,
+        json={
+            "question_id": q_view["id"],
+            "answer": {
+                "code": "SELECT d.dept_name, COUNT(e.id) AS emp_count FROM departments d JOIN employees e ON e.dept_id = d.id GROUP BY d.dept_name;",
+                "passed_count": 1,
+                "total_count": 2,
+                "overall_status": "Wrong Answer",
+                "test_results": [
+                    {"index": 1, "label": "Sample 1", "passed": True, "status": "Accepted"},
+                    {"index": 2, "label": "Hidden Empty Dept", "passed": False, "status": "Wrong Answer"},
+                ],
+            },
+        },
+    )
+    assert chk.status_code == 200, chk.text
+    assert chk.json()["locked"] is False
+    assert len(chk.json()["correct_answer"]["failing_testcases"]) == 1
+    assert chk.json()["correct_answer"]["failing_testcases"][0]["label"] == "Hidden Empty Dept"
+
+    # 4. Submit final SQL attempt with 1/2 passed -> 5.0/10 marks
+    sub = client.post(
+        f"/api/student/attempts/{att_data['attempt_id']}/submit",
+        headers=st_headers,
+        json={
+            "answers": {
+                str(q_view["id"]): {
+                    "code": sql_payload["solution"],
+                    "passed_count": 1,
+                    "total_count": 2,
+                    "overall_status": "Wrong Answer",
+                    "test_results": [
+                        {"index": 1, "passed": True},
+                        {"index": 2, "passed": False},
+                    ],
+                }
+            }
+        },
+    )
+    assert sub.status_code == 200
+    assert sub.json()["score"] == 5.0
+    assert sub.json()["graded_details"][0]["correct_answer"] == sql_payload["solution"]
+
+
+def test_predefined_sql_databases_endpoints_and_quiz_workflow(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # 1. List all 5 predefined PostgreSQL databases with realistic uneven row counts
+    list_res = client.get("/api/sql/databases", headers=admin_headers)
+    assert list_res.status_code == 200, list_res.text
+    dbs = list_res.json()["databases"]
+    assert len(dbs) == 5
+    by_key = {db["key"]: db for db in dbs}
+    assert set(by_key.keys()) == {"student_management", "employee_management", "ecommerce", "hospital", "banking"}
+    expected_counts = {
+        "student_management": {"departments": 6, "students": 120, "courses": 24, "enrollments": 360, "marks": 300, "attendance": 600},
+        "employee_management": {"departments": 8, "job_roles": 12, "employees": 100, "projects": 20, "assignments": 180, "salaries": 300},
+        "ecommerce": {"categories": 8, "customers": 100, "products": 60, "orders": 250, "order_items": 600, "payments": 250},
+        "hospital": {"departments": 8, "doctors": 25, "patients": 120, "appointments": 300, "prescriptions": 350, "bills": 200},
+        "banking": {"branches": 6, "customers": 100, "accounts": 140, "transactions": 600, "loans": 40, "loan_payments": 200},
+    }
+    for k, exp in expected_counts.items():
+        db = by_key[k]
+        assert db["table_row_counts"] == exp
+        assert db["total_rows"] == sum(exp.values())
+        assert len(db["edge_cases"]) >= 3
+        assert "CREATE TABLE" in db["schema_sql"]
+
+    # 2. Fetch detail (schema_sql + seed_sql) for each DB, and 404 for unknown key
+    for k in expected_counts:
+        detail_res = client.get(f"/api/sql/databases/{k}", headers=admin_headers)
+        assert detail_res.status_code == 200, f"Failed detail for {k}: {detail_res.text}"
+        detail = detail_res.json()
+        assert detail["key"] == k
+        assert "INSERT INTO" in detail["seed_sql"]
+
+    assert client.get("/api/sql/databases/unknown_db", headers=admin_headers).status_code == 404
+
+    # 3. Admin creates an SQL quiz using database_key="employee_management" WITHOUT manual schema_sql or input_testcases
+    ref_solution = (
+        "SELECT e.emp_id, e.name, e.salary "
+        "FROM Employees e "
+        "WHERE e.manager_id IS NULL "
+        "ORDER BY e.emp_id ASC;"
+    )
+    quiz_res = client.post(
+        "/api/admin/quizzes",
+        headers=admin_headers,
+        json={
+            "title": "Predefined Employee DB Assessment",
+            "duration_minutes": 30,
+            "passing_percentage": 50,
+            "questions": [
+                {
+                    "question_type": "sql",
+                    "prompt": "Find top-level managers with NULL manager_id",
+                    "marks": 10,
+                    "payload": {
+                        "title": "Top Managers (NULL manager_id)",
+                        "topic": "Self-Join & NULL Handling",
+                        "difficulty": "Easy",
+                        "description": "Return emp_id, name, and salary of all employees with manager_id IS NULL, ordered by emp_id ASC.",
+                        "database_key": "employee_management",
+                        "order_sensitive": True,
+                        "solution": ref_solution,
+                    },
+                }
+            ],
+        },
+    )
+    assert quiz_res.status_code == 201, quiz_res.text
+    created_quiz = quiz_res.json()
+    q_payload = created_quiz["questions"][0]["payload"]
+    assert q_payload["database_key"] == "employee_management"
+    assert q_payload["database_name"] == "Employee Management Database"
+    assert len(q_payload["input_testcases"]) == 1
+    assert q_payload["input_testcases"][0]["use_predefined_seed"] is True
+
+    # 4. Assign to student, student can fetch DB detail and start/submit quiz
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Predef SQL Student", "email": "predefsql@example.com", "phone": "+91 9811112233"},
+    )
+    assert st_res.status_code == 201
+    st_id = st_res.json()["student"]["id"]
+    st_pw = st_res.json()["initial_password"]
+    assign_res = client.post(
+        f"/api/admin/quizzes/{created_quiz['id']}/assign",
+        headers=admin_headers,
+        json={"student_ids": [st_id]},
+    )
+    assignment_id = assign_res.json()["created"][0]["id"]
+
+    st_auth = _login(client, "predefsql@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+    assert client.get("/api/sql/databases/employee_management", headers=st_headers).status_code == 200
+
+    started = client.post(f"/api/student/assignments/{assignment_id}/start", headers=st_headers).json()
+    st_q = started["questions"][0]
+    assert st_q["payload"]["database_key"] == "employee_management"
+    assert st_q["payload"]["database_name"] == "Employee Management Database"
+    assert st_q["payload"]["test_cases"][0]["use_predefined_seed"] is True
+    assert st_q["payload"]["reference_solution"] == ref_solution
+
+    submit_res = client.post(
+        f"/api/student/attempts/{started['attempt_id']}/submit",
+        headers=st_headers,
+        json={
+            "answers": {
+                str(st_q["id"]): {
+                    "code": ref_solution,
+                    "passed_count": 1,
+                    "total_count": 1,
+                    "overall_status": "Accepted",
+                    "test_results": [{"index": 1, "passed": True, "status": "Accepted"}],
+                }
+            }
+        },
+    )
+    assert submit_res.status_code == 200, submit_res.text
+    assert submit_res.json()["score"] == 10.0
+
+    # 5. Verify SQL Practice Arena vs Coding Practice Arena separation + database_key filter
+    sql_practice = client.get("/api/student/practice/questions?question_type=sql", headers=st_headers)
+    assert sql_practice.status_code == 200, sql_practice.text
+    sql_data = sql_practice.json()
+    assert len(sql_data["questions"]) >= 1
+    assert all(q["question_type"] == "sql" for q in sql_data["questions"])
+    assert "employee_management" in sql_data["available_filters"]["databases"]
+
+    emp_sql_only = client.get(
+        "/api/student/practice/questions?question_type=sql&database_key=employee_management",
+        headers=st_headers,
+    )
+    assert emp_sql_only.status_code == 200
+    assert len(emp_sql_only.json()["questions"]) >= 1
+    assert all(q["database_key"] == "employee_management" for q in emp_sql_only.json()["questions"])
+
+    coding_only = client.get("/api/student/practice/questions?question_type=coding", headers=st_headers)
+    assert coding_only.status_code == 200
+    assert all(q["question_type"] == "coding" for q in coding_only.json()["questions"])

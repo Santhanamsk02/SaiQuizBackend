@@ -1,7 +1,7 @@
 import random
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-ALL_QUESTION_TYPES = {"mcq", "fillup", "match", "true_false", "coding"}
+ALL_QUESTION_TYPES = {"mcq", "fillup", "match", "true_false", "coding", "sql"}
 
 
 def _q_type(q: Any) -> str:

@@ -697,8 +697,8 @@ def check_and_lock_answer(
         else None
     )
     correct_answer_value = graded["correct_answer"]
-    if question.question_type == "coding":
-        # Never expose full Java solution code during instant check; return only failing testcase info.
+    if question.question_type in {"coding", "sql"}:
+        # Never expose full Java/SQL solution code during instant check; return only failing testcase info.
         raw_results = (
             effective_answer.get("test_results")
             if isinstance(effective_answer, dict)
@@ -715,7 +715,7 @@ def check_and_lock_answer(
                 "label": tc.get("label") or f"Test Case {idx + 1}",
                 "is_sample": bool(tc.get("is_sample", idx < 2)),
                 "status": res_item.get("status") or ("Not Passing" if raw_results else "Not Evaluated"),
-                "input": tc.get("input"),
+                "input": tc.get("seed_sql") or tc.get("seedSql") if question.question_type == "sql" else tc.get("input"),
                 "expected": res_item.get("expectedDisplay") if res_item.get("expectedDisplay") is not None else tc.get("expected"),
                 "actual": res_item.get("actualDisplay"),
             })
@@ -733,17 +733,20 @@ def check_and_lock_answer(
         "partial": is_partial,
     }
 
-    locked_map[qid_str] = reveal_record
+    never_lock_type = question.question_type in {"coding", "sql"}
+    should_lock = not is_partial and not never_lock_type
+
+    if should_lock:
+        locked_map[qid_str] = reveal_record
+        attempt.locked_answers = locked_map
     draft_map = dict(attempt.draft_answers or {})
     draft_map[qid_str] = effective_answer
-
-    attempt.locked_answers = locked_map
     attempt.draft_answers = draft_map
     db.commit()
 
     return CheckAnswerResponse(
         **{k: v for k, v in reveal_record.items() if k != "partial"},
-        locked=not is_partial,
+        locked=should_lock,
         already_locked=False,
         partial=is_partial,
     )
@@ -885,6 +888,8 @@ def _progress_to_out(bank_item_id: int, prog: Optional[CodingPracticeProgress]) 
 
 @router.get("/practice/questions", response_model=CodingPracticeListResponse)
 def list_coding_practice_questions(
+    question_type: Optional[str] = None,
+    database_key: Optional[str] = None,
     difficulty: Optional[str] = None,
     topic: Optional[str] = None,
     subtopic: Optional[str] = None,
@@ -893,9 +898,11 @@ def list_coding_practice_questions(
     student: User = Depends(require_student),
     db: Session = Depends(get_db),
 ):
+    qt_norm = (question_type or "").strip().lower()
+    allowed_types = [qt_norm] if qt_norm in {"coding", "sql"} else ["coding", "sql"]
     bank_items = (
         db.query(QuestionBankItem)
-        .filter(QuestionBankItem.question_type == "coding")
+        .filter(QuestionBankItem.question_type.in_(allowed_types))
         .order_by(QuestionBankItem.id.asc())
         .all()
     )
@@ -922,10 +929,16 @@ def list_coding_practice_questions(
     topic_acc: Dict[str, Dict] = {}
     all_topics: Set[str] = set()
     all_subtopics: Set[str] = set()
+    all_db_keys: Set[str] = set()
     all_rows: List[CodingPracticeQuestionSummaryOut] = []
 
     for item in bank_items:
         title, t_name, sub_name, diff, rec_mins, tc_count, s_count = _extract_practice_meta(item)
+        item_payload = item.payload or {}
+        db_k = str(item_payload.get("database_key") or "").strip().lower()
+        db_n = str(item_payload.get("database_name") or "").strip()
+        if item.question_type == "sql":
+            all_db_keys.add(db_k or "custom")
         prog = prog_by_item.get(item.id)
         st = prog.status if prog else "unanswered"
 
@@ -981,6 +994,7 @@ def list_coding_practice_questions(
         all_rows.append(
             CodingPracticeQuestionSummaryOut(
                 id=item.id,
+                question_type=item.question_type,
                 title=title,
                 prompt=item.prompt,
                 subject=item.subject,
@@ -991,6 +1005,8 @@ def list_coding_practice_questions(
                 recommended_minutes=rec_mins,
                 testcase_count=tc_count,
                 sample_count=s_count,
+                database_key=db_k,
+                database_name=db_n,
                 status=st,
                 best_passed_count=(prog.best_passed_count or 0) if prog else 0,
                 total_count=(prog.total_count or tc_count) if prog else tc_count,
@@ -1003,6 +1019,7 @@ def list_coding_practice_questions(
         )
 
     diff_filter = (difficulty or "").strip().lower()
+    db_filter = (database_key or "").strip().lower()
     topic_filter = (topic or "").strip().lower()
     sub_filter = (subtopic or "").strip().lower()
     st_filter = (status_filter or "").strip().lower()
@@ -1010,6 +1027,10 @@ def list_coding_practice_questions(
 
     filtered_rows = []
     for row in all_rows:
+        if db_filter and db_filter != "all":
+            row_db = row.database_key.lower() if row.database_key else "custom"
+            if row_db != db_filter:
+                continue
         if diff_filter and diff_filter != "all" and row.difficulty.lower() != diff_filter:
             continue
         if topic_filter and topic_filter != "all" and row.topic.lower() != topic_filter:
@@ -1042,6 +1063,7 @@ def list_coding_practice_questions(
             "topics": sorted(all_topics),
             "subtopics": sorted(all_subtopics),
             "difficulties": ["Easy", "Medium", "Hard"],
+            "databases": sorted(all_db_keys),
         },
         questions=filtered_rows,
     )
@@ -1055,7 +1077,7 @@ def get_coding_practice_question(
 ):
     item = (
         db.query(QuestionBankItem)
-        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type == "coding")
+        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type.in_(["coding", "sql"]))
         .first()
     )
     if not item:
@@ -1081,7 +1103,7 @@ def get_coding_practice_question(
         recommended_minutes=rec_mins,
         marks=float(item.marks),
         prompt=item.prompt,
-        question_type="coding",
+        question_type=item.question_type,
         payload=view["payload"],
         progress=_progress_to_out(item.id, prog),
     )
@@ -1096,7 +1118,7 @@ def save_coding_practice_draft(
 ):
     item = (
         db.query(QuestionBankItem)
-        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type == "coding")
+        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type.in_(["coding", "sql"]))
         .first()
     )
     if not item:
@@ -1145,7 +1167,7 @@ def update_coding_practice_status(
 ):
     item = (
         db.query(QuestionBankItem)
-        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type == "coding")
+        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type.in_(["coding", "sql"]))
         .first()
     )
     if not item:
@@ -1205,7 +1227,7 @@ def submit_coding_practice_attempt(
 ):
     item = (
         db.query(QuestionBankItem)
-        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type == "coding")
+        .filter(QuestionBankItem.id == bank_item_id, QuestionBankItem.question_type.in_(["coding", "sql"]))
         .first()
     )
     if not item:
@@ -1269,7 +1291,7 @@ def get_my_profile(
 ):
     bank_items = (
         db.query(QuestionBankItem)
-        .filter(QuestionBankItem.question_type == "coding")
+        .filter(QuestionBankItem.question_type.in_(["coding", "sql"]))
         .order_by(QuestionBankItem.id.asc())
         .all()
     )
@@ -1354,6 +1376,7 @@ def get_my_profile(
 
         summary_row = CodingPracticeQuestionSummaryOut(
             id=item.id,
+            question_type=item.question_type,
             title=title,
             prompt=item.prompt,
             subject=item.subject,

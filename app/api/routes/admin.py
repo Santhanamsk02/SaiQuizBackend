@@ -143,17 +143,18 @@ def _quiz_to_summary(quiz: Quiz) -> QuizSummaryOut:
 
 
 def _sync_coding_questions_to_bank(db: Session, admin_id: int, questions: List[Question]) -> None:
-    """Automatically save newly created coding questions into the Question Bank."""
+    """Automatically save newly created coding or SQL questions into the Question Bank."""
     for q in questions:
-        if q.question_type != "coding" or q.bank_item_id is not None:
+        if q.question_type not in {"coding", "sql"} or q.bank_item_id is not None:
             continue
         payload = q.payload or {}
         title = str(payload.get("title") or "").strip()
-        topic = str(payload.get("topic") or "Java Coding").strip() or "Java Coding"
+        default_subject = "SQL Coding" if q.question_type == "sql" else "Java Coding"
+        topic = str(payload.get("topic") or default_subject).strip() or default_subject
         existing_candidates = (
             db.query(QuestionBankItem)
             .filter(
-                QuestionBankItem.question_type == "coding",
+                QuestionBankItem.question_type == q.question_type,
                 QuestionBankItem.prompt == q.prompt,
             )
             .all()
@@ -176,9 +177,9 @@ def _sync_coding_questions_to_bank(db: Session, admin_id: int, questions: List[Q
             continue
 
         bank_item = QuestionBankItem(
-            subject="Java Coding",
+            subject=default_subject,
             topic=topic,
-            question_type="coding",
+            question_type=q.question_type,
             prompt=q.prompt,
             marks=q.marks,
             payload=payload,
@@ -697,14 +698,14 @@ async def parse_upload_questions_for_quiz(
     saved_count = 0
     for row in parsed:
         bank_id = None
-        if save_to_bank or (auto_save_coding and row["question_type"] == "coding"):
+        if save_to_bank or (auto_save_coding and row["question_type"] in {"coding", "sql"}):
             existing_id = None
-            if row["question_type"] == "coding":
+            if row["question_type"] in {"coding", "sql"}:
                 title = str((row["payload"] or {}).get("title") or "").strip()
                 candidates = (
                     db.query(QuestionBankItem)
                     .filter(
-                        QuestionBankItem.question_type == "coding",
+                        QuestionBankItem.question_type == row["question_type"],
                         QuestionBankItem.prompt == row["prompt"],
                     )
                     .all()

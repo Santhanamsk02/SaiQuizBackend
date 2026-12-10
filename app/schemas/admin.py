@@ -3,6 +3,8 @@ import re
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
+from app.services.sql_databases import PREDEFINED_SQL_DB_KEYS, get_sql_database_detail
+
 
 # --- Student Management ---
 class StudentCreate(BaseModel):
@@ -54,7 +56,7 @@ class StudentPasswordResetResponse(BaseModel):
 
 
 # --- Quiz & Question Management ---
-QuestionType = Literal["mcq", "fillup", "match", "true_false", "coding"]
+QuestionType = Literal["mcq", "fillup", "match", "true_false", "coding", "sql"]
 ALLOWED_JAVA_TYPES = {
     "int",
     "long",
@@ -466,6 +468,146 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
             "input_testcases": input_testcases,
         }
 
+    if q_type == "sql":
+        title = str(p.get("title", "")).strip()
+        description = str(p.get("description", "")).strip()
+        topic = str(p.get("topic", "") or "SQL").strip()
+        subtopic = str(p.get("subtopic", "") or "").strip()
+        difficulty = str(p.get("difficulty", "") or "Medium").strip()
+        if difficulty not in {"Easy", "Medium", "Hard"}:
+            difficulty = "Medium"
+        hint = str(p.get("hint", "") or "").strip()
+
+        if not title:
+            raise ValueError("SQL question requires a title")
+        if not description:
+            raise ValueError("SQL question requires a description")
+
+        database_key = str(
+            p.get("database_key") or p.get("databaseKey") or ""
+        ).strip().lower()
+        db_detail = None
+        if database_key:
+            if database_key not in PREDEFINED_SQL_DB_KEYS:
+                raise ValueError(
+                    f"Unsupported database_key '{database_key}'. Choose one of: {', '.join(PREDEFINED_SQL_DB_KEYS)}"
+                )
+            db_detail = get_sql_database_detail(database_key)
+
+        schema_sql = str(p.get("schema_sql") or p.get("schemaSql") or "").strip()
+        if not schema_sql and not database_key:
+            raise ValueError(
+                "SQL question requires either a predefined database_key or schema_sql (CREATE TABLE statements with constraints/FKs)"
+            )
+
+        dialect = str(p.get("dialect") or "postgresql").strip() or "postgresql"
+        order_sensitive = bool(p.get("order_sensitive", p.get("orderSensitive", False)))
+        verification_query = str(p.get("verification_query") or p.get("verificationQuery") or "").strip()
+        starter_code = str(p.get("starter_code") or "-- Write your PostgreSQL query below\n").rstrip() + "\n"
+        solution = str(p.get("solution", "") or "").strip()
+        if not solution:
+            raise ValueError("SQL question requires the correct PostgreSQL solution query")
+
+        raw_constraints = p.get("constraints") or []
+        if isinstance(raw_constraints, str):
+            raw_constraints = raw_constraints.splitlines()
+        if not isinstance(raw_constraints, list):
+            raise ValueError("SQL constraints must be a list of lines")
+        constraints = [str(item).strip() for item in raw_constraints if str(item).strip()]
+
+        raw_examples = p.get("example_testcases") or []
+        if not isinstance(raw_examples, list):
+            raise ValueError("example_testcases must be a list")
+        example_testcases = []
+        for ex in raw_examples:
+            if not isinstance(ex, dict):
+                raise ValueError("Each example testcase must be an object")
+            ex_in = str(ex.get("input", "")).strip()
+            ex_out = str(ex.get("output", "")).strip()
+            ex_exp = str(ex.get("explanation", "") or ex.get("description", "") or "").strip()
+            ex_img = str(ex.get("image", "") or ex.get("image_url", "") or "").strip()
+            if not ex_in or not ex_out:
+                raise ValueError("Each example testcase requires input and output")
+            example_testcases.append({
+                "input": ex_in,
+                "output": ex_out,
+                "explanation": ex_exp,
+                "image": ex_img,
+            })
+
+        raw_inputs = p.get("input_testcases") or []
+        if not isinstance(raw_inputs, list):
+            raise ValueError("SQL input_testcases must be a list")
+        if len(raw_inputs) < 1:
+            if database_key and db_detail is not None:
+                total_rows = sum((db_detail.get("table_row_counts") or {}).values())
+                raw_inputs = [
+                    {
+                        "label": f"{db_detail['name']} ({total_rows} rows)" if total_rows else db_detail["name"],
+                        "seed_sql": "",
+                        "use_predefined_seed": True,
+                        "expected": None,
+                        "is_sample": True,
+                    }
+                ]
+            else:
+                raise ValueError("SQL question requires at least 1 input dataset testcase")
+        input_testcases = []
+        for idx, tc in enumerate(raw_inputs):
+            if not isinstance(tc, dict):
+                raise ValueError("Each SQL input testcase must be an object")
+            label = str(tc.get("label", "") or f"Dataset {idx + 1}").strip()
+            seed_sql = str(
+                tc.get("seed_sql")
+                if tc.get("seed_sql") is not None
+                else tc.get("seedSql", "")
+            ).strip()
+            use_predefined_seed = bool(
+                tc.get("use_predefined_seed")
+                if tc.get("use_predefined_seed") is not None
+                else tc.get("usePredefinedSeed", bool(database_key) and not seed_sql)
+            )
+            tc_schema = str(
+                tc.get("schema_sql")
+                if tc.get("schema_sql") is not None
+                else tc.get("schemaSql", "")
+            ).strip()
+            tc_order = tc.get("order_sensitive")
+            if tc_order is None:
+                tc_order = tc.get("orderSensitive")
+            item: Dict[str, Any] = {
+                "label": label,
+                "seed_sql": seed_sql,
+                "use_predefined_seed": use_predefined_seed,
+                "expected": tc.get("expected"),
+                "is_sample": bool(tc.get("is_sample", idx < 2)),
+            }
+            if tc_schema:
+                item["schema_sql"] = tc_schema
+            if tc_order is not None:
+                item["order_sensitive"] = bool(tc_order)
+            input_testcases.append(item)
+
+        return {
+            "title": title,
+            "description": description,
+            "topic": topic,
+            "subtopic": subtopic,
+            "difficulty": difficulty,
+            "hint": hint,
+            "constraints": constraints,
+            "example_testcases": example_testcases,
+            "database_key": database_key,
+            "database_name": db_detail["name"] if db_detail is not None else "",
+            "schema_sql": schema_sql,
+            "dialect": dialect,
+            "order_sensitive": order_sensitive,
+            "verification_query": verification_query,
+            "starter_code": starter_code,
+            "solution": solution,
+            "input_testcases": input_testcases,
+        }
+
     # true_false
     correct_answer = p.get("correct_answer")
     if not isinstance(correct_answer, bool):
@@ -478,7 +620,7 @@ class QuizSectionIn(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     description: Optional[str] = Field(default="", max_length=500)
     allowed_types: List[QuestionType] = Field(
-        default_factory=lambda: ["mcq", "fillup", "match", "true_false", "coding"]
+        default_factory=lambda: ["mcq", "fillup", "match", "true_false", "coding", "sql"]
     )
     questions_to_ask: Optional[int] = Field(default=None, ge=1, le=500)
 
