@@ -28,6 +28,8 @@ def _ensure_missing_columns() -> None:
             ("attempt_number", "INTEGER NOT NULL DEFAULT 1"),
             ("locked_answers", "TEXT NOT NULL DEFAULT '{}'" if is_sqlite else "JSONB NOT NULL DEFAULT '{}'::jsonb"),
             ("section_map", "TEXT NOT NULL DEFAULT '{}'" if is_sqlite else "JSONB NOT NULL DEFAULT '{}'::jsonb"),
+            ("paused_seconds", "INTEGER NOT NULL DEFAULT 0"),
+            ("timer_paused_at", "DATETIME" if is_sqlite else "TIMESTAMPTZ"),
         ],
     }
 

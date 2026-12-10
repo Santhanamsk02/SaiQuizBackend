@@ -946,3 +946,101 @@ def test_random_type_based_sections_insufficient_validation_and_qb_pagination(cl
     assert len(s2_qs) == 1
     assert all(q["question_type"] in {"mcq", "fillup"} for q in s1_qs)
     assert all(q["question_type"] == "true_false" for q in s2_qs)
+
+
+def test_repeat_only_failed_and_unseen_questions_across_attempts(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    st_res = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Ananya Iyer", "email": "ananya.iyer@example.com", "phone": "+91 9866667777"},
+    )
+    assert st_res.status_code == 201
+    st_id = st_res.json()["student"]["id"]
+    st_pw = st_res.json()["initial_password"]
+
+    # 3-question quiz with max_attempts=3 and sections so we verify failed repeats and correct never repeats
+    quiz_res = client.post(
+        "/api/admin/quizzes",
+        headers=admin_headers,
+        json={
+            "title": "Adaptive Retry Quiz",
+            "duration_minutes": 20,
+            "passing_percentage": 50,
+            "max_attempts": 3,
+            "sections": [
+                {"id": "mcq_sec", "title": "MCQ Section", "allowed_types": ["mcq"], "questions_to_ask": 2},
+                {"id": "tf_sec", "title": "TF Section", "allowed_types": ["true_false"], "questions_to_ask": 1},
+            ],
+            "questions": [
+                {
+                    "question_type": "mcq",
+                    "prompt": "Retry MCQ Alpha",
+                    "marks": 1,
+                    "payload": {"options": ["Right", "Wrong"], "correct_option_index": 0},
+                },
+                {
+                    "question_type": "mcq",
+                    "prompt": "Retry MCQ Beta",
+                    "marks": 1,
+                    "payload": {"options": ["Right", "Wrong"], "correct_option_index": 0},
+                },
+                {
+                    "question_type": "true_false",
+                    "prompt": "Retry TF Gamma",
+                    "marks": 1,
+                    "payload": {"correct_answer": True},
+                },
+            ],
+        },
+    )
+    assert quiz_res.status_code == 201, quiz_res.text
+    quiz_id = quiz_res.json()["id"]
+
+    client.post(f"/api/admin/quizzes/{quiz_id}/assign", headers=admin_headers, json={"student_ids": [st_id]})
+    st_auth = _login(client, "ananya.iyer@example.com", st_pw, "student")
+    st_headers = {"Authorization": f"Bearer {st_auth['access_token']}"}
+    a_id = client.get("/api/student/assignments", headers=st_headers).json()[0]["assignment_id"]
+
+    # Attempt 1: answer MCQ Alpha RIGHT (0), MCQ Beta WRONG (1), TF Gamma RIGHT (True)
+    att1 = client.post(f"/api/student/assignments/{a_id}/start", headers=st_headers).json()
+    assert len(att1["questions"]) == 3
+    q_alpha = next(q for q in att1["questions"] if q["prompt"] == "Retry MCQ Alpha")
+    q_beta = next(q for q in att1["questions"] if q["prompt"] == "Retry MCQ Beta")
+    q_gamma = next(q for q in att1["questions"] if q["prompt"] == "Retry TF Gamma")
+
+    sub1 = client.post(
+        f"/api/student/attempts/{att1['attempt_id']}/submit",
+        headers=st_headers,
+        json={
+            "answers": {
+                str(q_alpha["id"]): {"selected_index": 0},
+                str(q_beta["id"]): {"selected_index": 1},
+                str(q_gamma["id"]): {"answer": True},
+            }
+        },
+    )
+    assert sub1.status_code == 200, sub1.text
+    assert sub1.json()["score"] == 2.0
+
+    # Attempt 2: only the failed question (MCQ Beta) should appear; Alpha & Gamma were already answered correctly!
+    att2 = client.post(f"/api/student/assignments/{a_id}/start", headers=st_headers).json()
+    assert att2["attempt_number"] == 2
+    served_prompts_2 = {q["prompt"] for q in att2["questions"]}
+    assert served_prompts_2 == {"Retry MCQ Beta"}
+
+    # Complete Attempt 2 getting Beta RIGHT -> now all 3 questions are mastered
+    sub2 = client.post(
+        f"/api/student/attempts/{att2['attempt_id']}/submit",
+        headers=st_headers,
+        json={"answers": {str(q_beta["id"]): {"selected_index": 0}}},
+    )
+    assert sub2.status_code == 200
+    assert sub2.json()["score"] == 1.0
+
+    # Attempt 3: since 100% of questions are already mastered, fallback safely serves a non-empty quiz
+    att3 = client.post(f"/api/student/assignments/{a_id}/start", headers=st_headers).json()
+    assert att3["attempt_number"] == 3
+    assert len(att3["questions"]) == 3

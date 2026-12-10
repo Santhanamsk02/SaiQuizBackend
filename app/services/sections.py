@@ -1,5 +1,5 @@
 import random
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 ALL_QUESTION_TYPES = {"mcq", "fillup", "match", "true_false", "coding"}
 
@@ -133,13 +133,15 @@ def allocate_section_questions(
     pool: List[Any],
     shuffle_within: bool = False,
     multi_attempt_random: bool = False,
+    excluded_ids: Optional[Set[int]] = None,
 ) -> Tuple[List[Any], Dict[str, str]]:
     """
     Randomly draw questions per section based on allowed_types and questions_to_ask
-    without duplicating a question across sections.
+    without duplicating a question across sections or repeating already-mastered questions.
     """
     if not sections:
-        return list(pool), {}
+        eligible = [q for q in pool if not excluded_ids or q.id not in excluded_ids]
+        return eligible, {}
 
     ordered_for_alloc = sorted(
         enumerate(sections),
@@ -151,6 +153,7 @@ def allocate_section_questions(
     )
 
     used_ids: Set[int] = set()
+    blocked_ids: Set[int] = set(excluded_ids or ())
     chosen_by_sec_id: Dict[str, List[Any]] = {}
 
     for _orig_idx, sec in ordered_for_alloc:
@@ -161,7 +164,11 @@ def allocate_section_questions(
         req_raw = sec.get("questions_to_ask")
         req = int(req_raw) if req_raw is not None else None
 
-        explicit = [q for q in pool if q.id not in used_ids and q.section_id == sid]
+        explicit = [
+            q
+            for q in pool
+            if q.id not in used_ids and q.id not in blocked_ids and q.section_id == sid
+        ]
         if explicit:
             candidates = explicit
         else:
@@ -169,6 +176,7 @@ def allocate_section_questions(
                 q
                 for q in pool
                 if q.id not in used_ids
+                and q.id not in blocked_ids
                 and q.question_type in allowed
                 and (q.section_id is None or q.section_id == sid)
             ]

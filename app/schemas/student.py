@@ -94,6 +94,17 @@ class CheckAnswerResponse(BaseModel):
     partial: bool = False
 
 
+class TimerPauseRequest(BaseModel):
+    paused: bool
+
+
+class TimerPauseResponse(BaseModel):
+    paused: bool
+    paused_seconds: int
+    expires_at: datetime
+    remaining_seconds: int
+
+
 class RecordViolationRequest(BaseModel):
     violation_type: str = Field(min_length=2, max_length=50)
     details: Optional[str] = Field(default=None, max_length=255)

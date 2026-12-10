@@ -169,6 +169,8 @@ class QuizAttempt(Base):
     percentage = Column(Float, nullable=True)
     passed = Column(Boolean, nullable=True)
     violation_count = Column(Integer, nullable=False, default=0)
+    paused_seconds = Column(Integer, nullable=False, default=0)
+    timer_paused_at = Column(DateTime(timezone=True), nullable=True)
     graded_details = Column(JSON, nullable=True)
 
     assignment = relationship("QuizAssignment", back_populates="attempts")

@@ -1,7 +1,7 @@
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import random
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session, selectinload
@@ -23,6 +23,8 @@ from app.schemas.student import (
     StudentAttemptSummaryOut,
     StudentQuestionTypeBreakdownOut,
     SubmitAttemptRequest,
+    TimerPauseRequest,
+    TimerPauseResponse,
 )
 from app.services.grading import build_student_question_view, grade_attempt, grade_question
 from app.services.sections import allocate_section_questions
@@ -59,6 +61,29 @@ def _merge_locked_draft_answers(attempt: QuizAttempt, incoming_answers: Dict) ->
     return merged
 
 
+def _get_attempt_expires_at(attempt: QuizAttempt, now: Optional[datetime] = None) -> datetime:
+    """Compute effective expiration timestamp accounting for accumulated + active evaluation pauses."""
+    ref_now = now or datetime.now(timezone.utc)
+    started = _ensure_utc(attempt.started_at)
+    extra_seconds = int(getattr(attempt, "paused_seconds", 0) or 0)
+    paused_at = _ensure_utc(getattr(attempt, "timer_paused_at", None))
+    if paused_at is not None:
+        extra_seconds += max(0, int((ref_now - paused_at).total_seconds()))
+    return started + timedelta(minutes=attempt.quiz.duration_minutes) + timedelta(seconds=extra_seconds)
+
+
+def _flush_active_pause(attempt: QuizAttempt, now: Optional[datetime] = None) -> bool:
+    """Fold an open evaluation pause into paused_seconds and clear timer_paused_at."""
+    paused_at = _ensure_utc(getattr(attempt, "timer_paused_at", None))
+    if paused_at is None:
+        return False
+    ref_now = now or datetime.now(timezone.utc)
+    elapsed = max(0, int((ref_now - paused_at).total_seconds()))
+    attempt.paused_seconds = int(getattr(attempt, "paused_seconds", 0) or 0) + elapsed
+    attempt.timer_paused_at = None
+    return True
+
+
 def _finalize_attempt(
     db: Session,
     attempt: QuizAttempt,
@@ -79,6 +104,7 @@ def _finalize_attempt(
         passing_percentage=quiz.passing_percentage,
     )
     now = datetime.now(timezone.utc)
+    _flush_active_pause(attempt, now)
     attempt.draft_answers = effective_answers
     attempt.score = score
     attempt.max_score = max_score
@@ -99,9 +125,9 @@ def _finalize_attempt(
 def _check_and_handle_timeout(db: Session, attempt: QuizAttempt) -> bool:
     if attempt.status != "in_progress":
         return False
-    started = _ensure_utc(attempt.started_at)
-    expires_at = started + timedelta(minutes=attempt.quiz.duration_minutes)
-    if datetime.now(timezone.utc) >= expires_at:
+    now = datetime.now(timezone.utc)
+    expires_at = _get_attempt_expires_at(attempt, now)
+    if now >= expires_at:
         _finalize_attempt(db, attempt, attempt.draft_answers or {}, "timed_out")
         return True
     return False
@@ -373,6 +399,21 @@ def start_or_resume_attempt(
                 detail="The due date for this quiz has passed.",
             )
 
+        # On 2nd+ attempts, exclude questions already answered 100% correctly in previous attempts;
+        # failed or unanswered questions remain eligible to repeat.
+        correctly_answered_ids: Set[int] = set()
+        if finished_count > 0:
+            for prev_att in attempts:
+                if prev_att.status == "in_progress":
+                    continue
+                for detail in (prev_att.graded_details or []):
+                    if (
+                        isinstance(detail, dict)
+                        and detail.get("is_correct") is True
+                        and detail.get("question_id") is not None
+                    ):
+                        correctly_answered_ids.add(int(detail["question_id"]))
+
         pool = sorted(quiz.questions, key=lambda x: x.order_index)
         raw_sections = [s for s in (quiz.sections or []) if isinstance(s, dict) and s.get("id")]
         section_map: Dict[str, str] = {}
@@ -382,15 +423,33 @@ def start_or_resume_attempt(
                 pool,
                 shuffle_within=bool(quiz.shuffle_questions),
                 multi_attempt_random=(max_attempts > 1),
+                excluded_ids=correctly_answered_ids,
             )
+            if not selected_questions and correctly_answered_ids:
+                # Fallback only if student has already mastered 100% of every question across all sections
+                selected_questions, section_map = allocate_section_questions(
+                    raw_sections,
+                    pool,
+                    shuffle_within=bool(quiz.shuffle_questions),
+                    multi_attempt_random=(max_attempts > 1),
+                )
         else:
+            candidate_pool = (
+                [q for q in pool if q.id not in correctly_answered_ids]
+                if correctly_answered_ids
+                else pool
+            )
+            if not candidate_pool:
+                candidate_pool = pool
             target_count = (
-                min(quiz.questions_to_ask, len(pool)) if quiz.questions_to_ask else len(pool)
+                min(quiz.questions_to_ask, len(candidate_pool))
+                if quiz.questions_to_ask
+                else len(candidate_pool)
             )
             if quiz.questions_to_ask or quiz.shuffle_questions or max_attempts > 1:
-                selected_questions = random.sample(pool, target_count)
+                selected_questions = random.sample(candidate_pool, target_count)
             else:
-                selected_questions = pool[:target_count]
+                selected_questions = candidate_pool[:target_count]
 
         q_ids = [q.id for q in selected_questions]
 
@@ -422,9 +481,13 @@ def start_or_resume_attempt(
         db.commit()
         db.refresh(attempt)
 
+    now = datetime.now(timezone.utc)
+    if _flush_active_pause(attempt, now):
+        db.commit()
+        db.refresh(attempt)
     started_at = _ensure_utc(attempt.started_at)
-    expires_at = started_at + timedelta(minutes=quiz.duration_minutes)
-    remaining_seconds = max(0, int((expires_at - datetime.now(timezone.utc)).total_seconds()))
+    expires_at = _get_attempt_expires_at(attempt, now)
+    remaining_seconds = max(0, int((expires_at - now).total_seconds()))
 
     q_map = {q.id: q for q in quiz.questions}
     ordered_ids = attempt.question_order or [q.id for q in sorted(quiz.questions, key=lambda x: x.order_index)]
@@ -505,6 +568,40 @@ def save_draft_answers(
     attempt.draft_answers = _merge_locked_draft_answers(attempt, payload.answers)
     db.commit()
     return {"status": attempt.status, "saved": True, "timed_out": False}
+
+
+@router.post("/attempts/{attempt_id}/timer-pause", response_model=TimerPauseResponse)
+def set_attempt_timer_pause(
+    attempt_id: int,
+    payload: TimerPauseRequest,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    attempt = _get_active_student_attempt(db, attempt_id, student.id, load_questions=False)
+    if _check_and_handle_timeout(db, attempt):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Attempt time has expired.")
+    if attempt.status != "in_progress":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Attempt is already closed.")
+
+    now = datetime.now(timezone.utc)
+    if payload.paused:
+        if attempt.timer_paused_at is None:
+            attempt.timer_paused_at = now
+            db.commit()
+            db.refresh(attempt)
+    else:
+        if _flush_active_pause(attempt, now):
+            db.commit()
+            db.refresh(attempt)
+
+    expires_at = _get_attempt_expires_at(attempt, now)
+    remaining_seconds = max(0, int((expires_at - now).total_seconds()))
+    return TimerPauseResponse(
+        paused=attempt.timer_paused_at is not None,
+        paused_seconds=int(attempt.paused_seconds or 0),
+        expires_at=expires_at,
+        remaining_seconds=remaining_seconds,
+    )
 
 
 @router.post("/attempts/{attempt_id}/check-answer", response_model=CheckAnswerResponse)
@@ -689,9 +786,9 @@ def submit_attempt(
     attempt = _get_active_student_attempt(db, attempt_id, student.id)
 
     if attempt.status == "in_progress":
-        started = _ensure_utc(attempt.started_at)
-        expires_at = started + timedelta(minutes=attempt.quiz.duration_minutes)
-        is_timed_out = datetime.now(timezone.utc) > (expires_at + timedelta(seconds=10))
+        now = datetime.now(timezone.utc)
+        expires_at = _get_attempt_expires_at(attempt, now)
+        is_timed_out = now > (expires_at + timedelta(seconds=10))
         final_status = "timed_out" if is_timed_out else "submitted"
         _finalize_attempt(db, attempt, payload.answers, final_status)
 
