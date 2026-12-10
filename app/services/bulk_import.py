@@ -69,6 +69,89 @@ SAMPLE_TWO_SUM_SOLUTION = (
     "}\n"
 )
 
+SAMPLE_LEVEL_ORDER_STARTER = (
+    "import java.util.*;\n\n"
+    "class Solution {\n"
+    "    public List<List<Integer>> levelOrder(TreeNode root) {\n"
+    "        return new ArrayList<>();\n"
+    "    }\n"
+    "}\n"
+)
+
+SAMPLE_LEVEL_ORDER_SOLUTION = (
+    "import java.util.*;\n\n"
+    "class Solution {\n"
+    "    public List<List<Integer>> levelOrder(TreeNode root) {\n"
+    "        List<List<Integer>> res = new ArrayList<>();\n"
+    "        if (root == null) return res;\n"
+    "        Queue<TreeNode> q = new ArrayDeque<>();\n"
+    "        q.offer(root);\n"
+    "        while (!q.isEmpty()) {\n"
+    "            int sz = q.size();\n"
+    "            List<Integer> level = new ArrayList<>();\n"
+    "            for (int i = 0; i < sz; i++) {\n"
+    "                TreeNode cur = q.poll();\n"
+    "                level.add(cur.val);\n"
+    "                if (cur.left != null) q.offer(cur.left);\n"
+    "                if (cur.right != null) q.offer(cur.right);\n"
+    "            }\n"
+    "            res.add(level);\n"
+    "        }\n"
+    "        return res;\n"
+    "    }\n"
+    "}\n"
+)
+
+SAMPLE_REVERSE_LIST_STARTER = (
+    "import java.util.*;\n\n"
+    "class Solution {\n"
+    "    public ListNode reverseList(ListNode head) {\n"
+    "        return null;\n"
+    "    }\n"
+    "}\n"
+)
+
+SAMPLE_REVERSE_LIST_SOLUTION = (
+    "import java.util.*;\n\n"
+    "class Solution {\n"
+    "    public ListNode reverseList(ListNode head) {\n"
+    "        ListNode prev = null, cur = head;\n"
+    "        while (cur != null) {\n"
+    "            ListNode next = cur.next;\n"
+    "            cur.next = prev;\n"
+    "            prev = cur;\n"
+    "            cur = next;\n"
+    "        }\n"
+    "        return prev;\n"
+    "    }\n"
+    "}\n"
+)
+
+SAMPLE_GROUP_ANAGRAMS_STARTER = (
+    "import java.util.*;\n\n"
+    "class Solution {\n"
+    "    public List<List<String>> groupAnagrams(String[] strs) {\n"
+    "        return new ArrayList<>();\n"
+    "    }\n"
+    "}\n"
+)
+
+SAMPLE_GROUP_ANAGRAMS_SOLUTION = (
+    "import java.util.*;\n\n"
+    "class Solution {\n"
+    "    public List<List<String>> groupAnagrams(String[] strs) {\n"
+    "        Map<String, List<String>> groups = new HashMap<>();\n"
+    "        for (String s : strs) {\n"
+    "            char[] ch = s.toCharArray();\n"
+    "            Arrays.sort(ch);\n"
+    "            String key = new String(ch);\n"
+    "            groups.computeIfAbsent(key, k -> new ArrayList<>()).add(s);\n"
+    "        }\n"
+    "        return new ArrayList<>(groups.values());\n"
+    "    }\n"
+    "}\n"
+)
+
 SAMPLE_ROWS = [
     [
         "Computer Science",
@@ -210,6 +293,90 @@ SAMPLE_ROWS = [
         SAMPLE_TWO_SUM_SOLUTION,
         "Sample 1 | nums=[2,7,11,15], target=9 | expected=[0,1] | sample=true\nSample 2 | nums=[3,2,4], target=6 | expected=[1,2] | sample=true\nDuplicates | nums=[3,3], target=6 | sample=false",
     ],
+    [
+        "Java Coding",
+        "Trees & BFS",
+        "coding",
+        "Given the root of a binary tree, return the level order traversal of its nodes' values.",
+        15,
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "true",
+        "Binary Tree Level Order Traversal",
+        "Medium",
+        "Given the root of a binary tree, return the level order traversal of its nodes' values (from left to right, level by level).",
+        "Use a Queue<TreeNode> and process one level at a time.",
+        "The number of nodes in the tree is in the range [0, 2000].\n-1000 <= Node.val <= 1000",
+        "Input: root = [3,9,20,null,null,15,7] | Output: [[3],[9,20],[15,7]] | Explanation: Level 0 has [3], level 1 has [9,20], level 2 has [15,7].\nInput: root = [1] | Output: [[1]] | Explanation: Single root node.",
+        "List<List<Integer>> levelOrder(TreeNode root) | comparison=exact | class=Solution",
+        SAMPLE_LEVEL_ORDER_STARTER,
+        SAMPLE_LEVEL_ORDER_SOLUTION,
+        "Sample 1 | root=[3,9,20,null,null,15,7] | expected=[[3],[9,20],[15,7]] | sample=true\nSample 2 | root=[1] | expected=[[1]] | sample=true\nEmpty Tree | root=[] | sample=false",
+    ],
+    [
+        "Java Coding",
+        "Linked List",
+        "coding",
+        "Given the head of a singly linked list, reverse the list and return the reversed list.",
+        10,
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "true",
+        "Reverse Linked List",
+        "Easy",
+        "Given the head of a singly linked list, reverse the list, and return the reversed list.",
+        "Maintain prev and cur pointers and reverse links iteratively.",
+        "The number of nodes in the list is the range [0, 5000].\n-5000 <= Node.val <= 5000",
+        "Input: head = [1,2,3,4,5] | Output: [5,4,3,2,1] | Explanation: Reversed singly linked list.\nInput: head = [1,2] | Output: [2,1] | Explanation: Two nodes swapped.",
+        "ListNode reverseList(ListNode head) | comparison=exact | class=Solution",
+        SAMPLE_REVERSE_LIST_STARTER,
+        SAMPLE_REVERSE_LIST_SOLUTION,
+        "Sample 1 | head=[1,2,3,4,5] | expected=[5,4,3,2,1] | sample=true\nSample 2 | head=[1,2] | expected=[2,1] | sample=true\nEmpty List | head=[] | sample=false",
+    ],
+    [
+        "Java Coding",
+        "Strings & Hashing",
+        "coding",
+        "Given an array of strings strs, group the anagrams together. Return a List<List<String>> in any order.",
+        15,
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "true",
+        "Group Anagrams",
+        "Medium",
+        "Given an array of strings strs, group the anagrams together. You can return the answer in any order.",
+        "Sort characters of each string to use as a HashMap canonical key.",
+        "1 <= strs.length <= 10^4\n0 <= strs[i].length <= 100\nstrs[i] consists of lowercase English letters.",
+        'Input: strs = ["eat","tea","tan","ate","nat","bat"] | Output: [["bat"],["nat","tan"],["ate","eat","tea"]] | Explanation: Words with identical sorted letters belong to the same group.',
+        "List<List<String>> groupAnagrams(String[] strs) | comparison=unordered | class=Solution",
+        SAMPLE_GROUP_ANAGRAMS_STARTER,
+        SAMPLE_GROUP_ANAGRAMS_SOLUTION,
+        'Sample 1 | strs=["eat","tea","tan","ate","nat","bat"] | expected=[["bat"],["nat","tan"],["ate","eat","tea"]] | sample=true\nSingle Empty | strs=[""] | expected=[[""]] | sample=true\nTwo Singles | strs=["a","b"] | sample=false',
+    ],
 ]
 
 TYPE_ALIASES = {
@@ -342,23 +509,45 @@ def _coerce_java_typed_value(raw_val: str, java_type: str) -> Any:
                     return text[1:-1]
             return text[1:-1]
         return text
-    if java_type == "boolean":
+    if java_type in {"char", "Character"}:
+        if java_type == "Character" and text.lower() == "null":
+            return None
+        if (text.startswith('"') and text.endswith('"')) or (text.startswith("'") and text.endswith("'")):
+            inner = text[1:-1]
+            return inner[0] if inner else ""
+        return text[0] if text else ""
+    if java_type in {"boolean", "Boolean"}:
+        if java_type == "Boolean" and text.lower() == "null":
+            return None
         parsed = _parse_bool(text, default=None)
         if parsed is None:
             raise ValueError(f"Expected boolean value, got '{raw_val}'.")
         return parsed
-    if java_type in {"int", "long"}:
+    if java_type in {"int", "long", "short", "byte", "Integer", "Long", "Short", "Byte"}:
+        if java_type in {"Integer", "Long", "Short", "Byte"} and text.lower() == "null":
+            return None
         return int(text)
-    if java_type == "double":
+    if java_type in {"double", "float", "Double", "Float"}:
+        if java_type in {"Double", "Float"} and text.lower() == "null":
+            return None
         return float(text)
-    if java_type.endswith("[]") or java_type.startswith(("List<", "Set<")) or java_type in {"ListNode", "TreeNode", "Node"}:
+    if (
+        java_type.endswith("[]")
+        or java_type.startswith((
+            "List<", "ArrayList<", "LinkedList<",
+            "Set<", "HashSet<", "LinkedHashSet<", "TreeSet<",
+            "Queue<", "Deque<", "ArrayDeque<", "Stack<",
+            "Collection<", "Iterable<",
+        ))
+        or java_type in {"ListNode", "TreeNode", "Node"}
+    ):
         if not text:
             return []
         if text.lower() == "null":
             return None
         normalized = text if text.startswith("[") else f"[{text}]"
         return json.loads(normalized)
-    if java_type.startswith("Map<"):
+    if java_type.startswith(("Map<", "HashMap<", "LinkedHashMap<", "TreeMap<")):
         if not text:
             return {}
         if text.lower() == "null":
@@ -367,6 +556,8 @@ def _coerce_java_typed_value(raw_val: str, java_type: str) -> Any:
         if not isinstance(loaded, dict):
             raise ValueError(f"Expected JSON object for {java_type}, got '{raw_val}'.")
         return loaded
+    if text.lower() == "null":
+        return None
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -555,7 +746,7 @@ def _parse_input_testcases(raw: str, method_def: Dict[str, Any]) -> List[Dict[st
     cases: List[Dict[str, Any]] = []
 
     for idx, line in enumerate(lines):
-        segs = [s.strip() for s in line.split("|") if s.strip()]
+        segs = _split_top_level(line, "|")
         label = f"Test Case {idx + 1}"
         input_map: Dict[str, Any] = {}
         expected_val: Any = None
@@ -1102,10 +1293,11 @@ def build_sample_xlsx_bytes() -> bytes:
         ["hint", "coding (optional)", "Optional algorithmic hint."],
         ["constraints", "coding (optional)", "One constraint per line, separated by newlines or ';'."],
         ["example_testcases", "coding (optional)", "One per line: 'Input: ... | Output: ... | Explanation: ... | Image: https://...' (or JSON list with optional image)."],
-        ["method_definition", "coding", "Java signature e.g. 'int[] twoSum(int[] nums, int target) | comparison=unordered_int_array | class=Solution' (or JSON object)."],
-        ["starter_code", "coding (optional)", "Student starter template; auto-generated from method_definition if left blank."],
+        ["method_definition", "coding", "ANY valid Java type supported (no fixed list): e.g. 'int[] twoSum(int[] nums, int target) | comparison=unordered_int_array', 'List<List<String>> groupAnagrams(String[] strs) | comparison=unordered', 'List<List<Integer>> levelOrder(TreeNode root)', 'ListNode reverseList(ListNode head)', 'Map<String, List<String>> solve(char[][] grid)'. Comparison options: exact (default), unordered_int_array, unordered."],
+        ["starter_code", "coding (optional)", "Student starter template; auto-generated from method_definition (including TreeNode/ListNode/Node header comments) if left blank."],
         ["solution", "coding", "Complete reference Java class solution."],
         ["input_testcases", "coding", "Sample: 'Sample 1 | nums=[2,7,11,15], target=9 | expected=[0,1] | sample=true'. Hidden (input only, expected auto-computed from solution): 'Hidden 1 | nums=[3,3], target=6 | sample=false'."],
+        ["Type Formats (TreeNode, ListNode, Node, Nested Collections)", "coding reference", "TreeNode: level-order JSON array e.g. root=[3,9,20,null,null,15,7] | ListNode: linked values array e.g. head=[1,2,3,4,5] | Node (Graph): 1-indexed adjacency list e.g. node=[[2,4],[1,3],[2,4],[1,3]] | List<List<String>> / char[][]: quoted nested JSON arrays e.g. strs=[[\"eat\",\"tea\"]] or grid=[[\"a\",\"b\"]] | Map<K,V>: JSON object e.g. counts={\"a\":1} | Set<T>: JSON array e.g. [\"a\",\"b\"]."],
     ]
     for gr in guide_rows:
         inst.append(gr)
@@ -1119,11 +1311,17 @@ def build_sample_xlsx_bytes() -> bytes:
 
 
 def build_sample_docx_bytes() -> bytes:
-    """Build a valid Word (.docx) template with Coding + standard question examples."""
+    """Build a valid Word (.docx) template with Coding (arrays, TreeNode, ListNode, List<List<String>>) + MCQ examples."""
     lines = [
         "Quiz Portal for Sai - Coding & Question Bulk Upload Template (.docx)",
         "Separate each question block with '===' on its own line.",
-        "Optional Example Image: Add '| Image: https://...' on an Example line, OR paste an image directly below an Example line in Word.",
+        "Optional Example Image -> Add '| Image: https://...' on an Example line, OR paste an image directly below an Example line in Word.",
+        "Supported Java Types -> ANY Java return/parameter type works (primitives, String, char[][], List<T>, List<List<String>>, Set<T>, Map<K, V>, TreeNode, ListNode, Node, void).",
+        "  * TreeNode format -> Level-order JSON array, e.g. root=[3,9,20,null,null,15,7]",
+        "  * ListNode format -> Singly-linked values array, e.g. head=[1,2,3,4,5]",
+        "  * Node (Graph) format -> 1-indexed adjacency list, e.g. node=[[2,4],[1,3],[2,4],[1,3]]",
+        "  * List<List<String>> / char[][] / Map format -> Valid JSON, e.g. expected=[[\"bat\"],[\"nat\",\"tan\"]] or counts={\"a\":1}",
+        "  * Comparison modes -> exact (default), unordered_int_array, unordered (for List<List<String>>, Sets, etc.)",
         "===",
         "Question Type: coding",
         "Subject: Java Coding",
@@ -1173,6 +1371,73 @@ def build_sample_docx_bytes() -> bytes:
         "Sample 1 | nums=[2,7,11,15], target=9 | expected=[0,1] | sample=true",
         "Sample 2 | nums=[3,2,4], target=6 | expected=[1,2] | sample=true",
         "Duplicates | nums=[3,3], target=6 | sample=false",
+        "===",
+        "Question Type: coding",
+        "Subject: Java Coding",
+        "Topic: Trees & BFS",
+        "Marks: 15",
+        "Title: Binary Tree Level Order Traversal",
+        "Difficulty: Medium",
+        "Description:",
+        "Given the root of a binary tree, return the level order traversal of its nodes' values (from left to right, level by level).",
+        "Hint:",
+        "Use a Queue<TreeNode> to iterate one level at a time.",
+        "Constraints:",
+        "The number of nodes in the tree is in the range [0, 2000].",
+        "-1000 <= Node.val <= 1000",
+        "Example Testcases:",
+        "Input: root = [3,9,20,null,null,15,7] | Output: [[3],[9,20],[15,7]] | Explanation: Root 3 is level 0; 9 and 20 form level 1; 15 and 7 form level 2.",
+        "Method Definition:",
+        "List<List<Integer>> levelOrder(TreeNode root) | comparison=exact | class=Solution",
+        "Solution:",
+        SAMPLE_LEVEL_ORDER_SOLUTION,
+        "Input Testcases:",
+        "Sample 1 | root=[3,9,20,null,null,15,7] | expected=[[3],[9,20],[15,7]] | sample=true",
+        "Sample 2 | root=[1] | expected=[[1]] | sample=true",
+        "Empty Tree | root=[] | sample=false",
+        "===",
+        "Question Type: coding",
+        "Subject: Java Coding",
+        "Topic: Linked List",
+        "Marks: 10",
+        "Title: Reverse Linked List",
+        "Difficulty: Easy",
+        "Description:",
+        "Given the head of a singly linked list, reverse the list, and return the reversed list.",
+        "Constraints:",
+        "The number of nodes in the list is in the range [0, 5000].",
+        "Example Testcases:",
+        "Input: head = [1,2,3,4,5] | Output: [5,4,3,2,1] | Explanation: Linked list links are reversed.",
+        "Method Definition:",
+        "ListNode reverseList(ListNode head) | comparison=exact | class=Solution",
+        "Solution:",
+        SAMPLE_REVERSE_LIST_SOLUTION,
+        "Input Testcases:",
+        "Sample 1 | head=[1,2,3,4,5] | expected=[5,4,3,2,1] | sample=true",
+        "Sample 2 | head=[1,2] | expected=[2,1] | sample=true",
+        "Empty List | head=[] | sample=false",
+        "===",
+        "Question Type: coding",
+        "Subject: Java Coding",
+        "Topic: Strings & Hashing",
+        "Marks: 15",
+        "Title: Group Anagrams",
+        "Difficulty: Medium",
+        "Description:",
+        "Given an array of strings strs, group the anagrams together. You can return the answer in any order.",
+        "Constraints:",
+        "1 <= strs.length <= 10^4",
+        "0 <= strs[i].length <= 100",
+        "Example Testcases:",
+        'Input: strs = ["eat","tea","tan","ate","nat","bat"] | Output: [["bat"],["nat","tan"],["ate","eat","tea"]] | Explanation: Anagrams share the same sorted characters.',
+        "Method Definition:",
+        "List<List<String>> groupAnagrams(String[] strs) | comparison=unordered | class=Solution",
+        "Solution:",
+        SAMPLE_GROUP_ANAGRAMS_SOLUTION,
+        "Input Testcases:",
+        'Sample 1 | strs=["eat","tea","tan","ate","nat","bat"] | expected=[["bat"],["nat","tan"],["ate","eat","tea"]] | sample=true',
+        'Single Empty | strs=[""] | expected=[[""]] | sample=true',
+        'Two Singles | strs=["a","b"] | sample=false',
         "===",
         "Question Type: mcq",
         "Subject: Java Fundamentals",

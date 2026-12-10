@@ -59,13 +59,28 @@ ALLOWED_JAVA_TYPES = {
     "int",
     "long",
     "double",
+    "float",
+    "short",
+    "byte",
     "boolean",
+    "char",
+    "Integer",
+    "Long",
+    "Double",
+    "Float",
+    "Boolean",
+    "Character",
     "String",
+    "Object",
     "int[]",
     "long[]",
     "double[]",
+    "boolean[]",
+    "char[]",
     "String[]",
     "int[][]",
+    "char[][]",
+    "String[][]",
     "List<Integer>",
     "List<Long>",
     "List<Double>",
@@ -73,11 +88,13 @@ ALLOWED_JAVA_TYPES = {
     "List<String>",
     "List<List<Integer>>",
     "List<List<String>>",
+    "List<int[]>",
     "Set<Integer>",
     "Set<String>",
     "Map<String, Integer>",
     "Map<Integer, Integer>",
     "Map<String, String>",
+    "Map<String, List<String>>",
     "Map<Integer, List<Integer>>",
     "ListNode",
     "TreeNode",
@@ -85,16 +102,90 @@ ALLOWED_JAVA_TYPES = {
     "void",
 }
 
+_JAVA_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$")
+
 
 def normalize_java_type(raw_type: str) -> str:
-    """Normalize whitespace in generic Java type signatures (e.g., Map<String,Integer> -> Map<String, Integer>)."""
+    """Normalize whitespace in generic/array Java type signatures (e.g., Map<String,Integer> -> Map<String, Integer>)."""
     text = re.sub(r"\s+", " ", str(raw_type or "")).strip()
+    text = re.sub(r"\s*\[\s*\]", "[]", text)
     if "<" not in text:
         return text
     text = re.sub(r"\s*<\s*", "<", text)
     text = re.sub(r"\s*>\s*", ">", text)
     text = re.sub(r"\s*,\s*", ", ", text)
+    # Collapse spaces between closing angle brackets before [] or > (e.g. List<List<String> >)
+    text = re.sub(r">\s+>", ">>", text)
     return text
+
+
+def _split_top_level_generic_args(arg_str: str) -> Optional[List[str]]:
+    args: List[str] = []
+    depth = 0
+    buf: List[str] = []
+    for ch in arg_str:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch == "," and depth == 0:
+            item = "".join(buf).strip()
+            if not item:
+                return None
+            args.append(item)
+            buf = []
+            continue
+        buf.append(ch)
+    if depth != 0:
+        return None
+    tail = "".join(buf).strip()
+    if not tail:
+        return None
+    args.append(tail)
+    return args
+
+
+def is_valid_java_type(raw_type: str, allow_void: bool = False) -> bool:
+    """Validate arbitrary Java primitive, array, generic collection, node, or custom class type names."""
+    text = normalize_java_type(raw_type)
+    if not text or len(text) > 200:
+        return False
+    if any(bad in text for bad in (";", "{", "}", "(", ")", "=", "\n", "\r", "'", '"', "/")):
+        return False
+    if text == "void":
+        return allow_void
+
+    while text.endswith("[]"):
+        text = text[:-2].strip()
+        if not text or text == "void":
+            return False
+
+    if "<" not in text:
+        if ">" in text:
+            return False
+        if text == "?":
+            return True
+        if text.startswith("? extends "):
+            return is_valid_java_type(text[len("? extends "):], allow_void=False)
+        if text.startswith("? super "):
+            return is_valid_java_type(text[len("? super "):], allow_void=False)
+        return bool(_JAVA_IDENT_RE.match(text))
+
+    lt_idx = text.find("<")
+    if not text.endswith(">") or lt_idx <= 0:
+        return False
+    base = text[:lt_idx].strip()
+    inner = text[lt_idx + 1 : -1].strip()
+    if not _JAVA_IDENT_RE.match(base) or base in {
+        "void", "int", "long", "double", "float", "short", "byte", "boolean", "char"
+    }:
+        return False
+    args = _split_top_level_generic_args(inner)
+    if not args:
+        return False
+    return all(is_valid_java_type(arg, allow_void=False) for arg in args)
 
 
 _NODE_DEFINITION_COMMENTS = {
@@ -147,32 +238,57 @@ def _build_default_java_starter(method_def: Dict[str, Any]) -> str:
     params = method_def.get("params") or []
     param_str = ", ".join(f"{normalize_java_type(p['type'])} {p['name']}" for p in params)
 
-    used_types = {return_type} | {normalize_java_type(p.get("type", "")) for p in params}
+    used_text = " ".join([return_type] + [normalize_java_type(p.get("type", "")) for p in params])
     node_header = "".join(
         _NODE_DEFINITION_COMMENTS[t]
         for t in ("ListNode", "TreeNode", "Node")
-        if t in used_types
+        if re.search(rf"\b{t}\b", used_text)
     )
 
-    if return_type.startswith("List<"):
+    if return_type == "void":
+        default_return = ""
+    elif return_type.endswith("[]"):
+        dims = 0
+        elem = return_type
+        while elem.endswith("[]"):
+            dims += 1
+            elem = elem[:-2].strip()
+        raw_elem = elem.split("<", 1)[0].strip()
+        brackets = "[0]" + "[]" * (dims - 1)
+        default_return = f"        return new {raw_elem}{brackets};"
+    elif return_type.startswith(("List<", "ArrayList<", "Collection<")):
         default_return = "        return new ArrayList<>();"
-    elif return_type.startswith("Set<"):
+    elif return_type.startswith("LinkedList<"):
+        default_return = "        return new LinkedList<>();"
+    elif return_type.startswith(("Set<", "HashSet<", "LinkedHashSet<")):
         default_return = "        return new HashSet<>();"
-    elif return_type.startswith("Map<"):
+    elif return_type.startswith("TreeSet<"):
+        default_return = "        return new TreeSet<>();"
+    elif return_type.startswith(("Map<", "HashMap<", "LinkedHashMap<")):
         default_return = "        return new HashMap<>();"
+    elif return_type.startswith("TreeMap<"):
+        default_return = "        return new TreeMap<>();"
+    elif return_type.startswith(("Queue<", "Deque<", "ArrayDeque<")):
+        default_return = "        return new ArrayDeque<>();"
+    elif return_type.startswith("Stack<"):
+        default_return = "        return new Stack<>();"
     else:
         default_return = {
-            "void": "",
             "int": "        return 0;",
+            "short": "        return (short) 0;",
+            "byte": "        return (byte) 0;",
             "long": "        return 0L;",
             "double": "        return 0.0;",
+            "float": "        return 0.0f;",
             "boolean": "        return false;",
+            "char": "        return '\\0';",
+            "Integer": "        return 0;",
+            "Long": "        return 0L;",
+            "Double": "        return 0.0;",
+            "Float": "        return 0.0f;",
+            "Boolean": "        return false;",
+            "Character": "        return '\\0';",
             "String": '        return "";',
-            "int[]": "        return new int[0];",
-            "long[]": "        return new long[0];",
-            "double[]": "        return new double[0];",
-            "String[]": "        return new String[0];",
-            "int[][]": "        return new int[0][0];",
         }.get(return_type, "        return null;")
     body = f"\n{default_return}\n" if default_return else "\n"
     return (
@@ -284,8 +400,8 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
             comparison = "exact"
         if not method_name:
             raise ValueError("method_definition requires methodName")
-        if return_type not in ALLOWED_JAVA_TYPES:
-            raise ValueError(f"Unsupported Java returnType: {return_type}")
+        if not is_valid_java_type(return_type, allow_void=True):
+            raise ValueError(f"Invalid Java returnType: {return_type}")
 
         raw_params = method_raw.get("params") or []
         if not isinstance(raw_params, list):
@@ -296,7 +412,7 @@ def validate_and_normalize_question_payload(q_type: QuestionType, p: Dict[str, A
                 raise ValueError("Each method parameter must have name and type")
             p_name = str(prm.get("name", "")).strip()
             p_type = normalize_java_type(prm.get("type", ""))
-            if not p_name or p_type not in (ALLOWED_JAVA_TYPES - {"void"}):
+            if not p_name or not is_valid_java_type(p_type, allow_void=False):
                 raise ValueError(f"Invalid method parameter: {p_name} ({p_type})")
             params.append({"name": p_name, "type": p_type})
 

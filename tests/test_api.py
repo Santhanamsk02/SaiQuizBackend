@@ -303,7 +303,7 @@ def test_question_bank_excel_csv_upload_and_multi_attempt_random_subset(client: 
         },
     )
     assert upload_res.status_code == 201, upload_res.text
-    assert upload_res.json()["imported_count"] == 5
+    assert upload_res.json()["imported_count"] == 8
 
     # 3. Also upload CSV to Question Bank under another Subject/Topic
     csv_content = (
@@ -728,7 +728,7 @@ def test_bulk_upload_coding_templates_xlsx_csv_docx(client):
     assert docx_res.status_code == 200
     assert "wordprocessingml.document" in docx_res.headers["content-type"]
 
-    # 2. Upload .docx sample to Question Bank -> imports 1 coding + 1 MCQ
+    # 2. Upload .docx sample to Question Bank -> imports 4 coding (Two Sum, TreeNode, ListNode, List<List<String>>) + 1 MCQ
     up_docx = client.post(
         "/api/admin/question-bank/upload",
         headers=admin_headers,
@@ -743,8 +743,10 @@ def test_bulk_upload_coding_templates_xlsx_csv_docx(client):
     )
     assert up_docx.status_code == 201, up_docx.text
     docx_data = up_docx.json()
-    assert docx_data["imported_count"] == 2
-    coding_item = next(i for i in docx_data["items"] if i["question_type"] == "coding")
+    assert docx_data["imported_count"] == 5
+    coding_item = next(
+        i for i in docx_data["items"] if i["question_type"] == "coding" and i["payload"]["title"] == "Two Sum"
+    )
     assert coding_item["payload"]["title"] == "Two Sum"
     assert coding_item["payload"]["method_definition"]["methodName"] == "twoSum"
     assert coding_item["payload"]["method_definition"]["comparison"] == "unordered_int_array"
@@ -772,12 +774,14 @@ def test_bulk_upload_coding_templates_xlsx_csv_docx(client):
     )
     assert up_xlsx.status_code == 200, up_xlsx.text
     xlsx_parsed = up_xlsx.json()
-    assert xlsx_parsed["count"] == 5
-    xlsx_coding = next(q for q in xlsx_parsed["questions"] if q["question_type"] == "coding")
+    assert xlsx_parsed["count"] == 8
+    xlsx_coding = next(
+        q for q in xlsx_parsed["questions"] if q["question_type"] == "coding" and q["payload"]["title"] == "Two Sum"
+    )
     assert xlsx_coding["bank_item_id"] is not None
     assert len(xlsx_coding["payload"]["input_testcases"]) == 3
 
-    # 4. Upload .csv sample via parse-upload -> parses all 5 rows including coding cleanly
+    # 4. Upload .csv sample via parse-upload -> parses all 8 rows including coding cleanly
     up_csv = client.post(
         "/api/admin/questions/parse-upload",
         headers=admin_headers,
@@ -785,7 +789,7 @@ def test_bulk_upload_coding_templates_xlsx_csv_docx(client):
         files={"file": ("questions_sample.csv", csv_res.content, "text/csv")},
     )
     assert up_csv.status_code == 200, up_csv.text
-    assert up_csv.json()["count"] == 5
+    assert up_csv.json()["count"] == 8
 
 
 def test_coding_show_answer_returns_only_failing_testcases(client):
@@ -2128,3 +2132,142 @@ def test_coding_example_testcase_images_and_bank_get(client: TestClient):
     assert len(ex_cases) == 2
     assert ex_cases[0]["image"].startswith("data:image/png;base64,")
     assert ex_cases[1]["image"] == "https://example.com/graph2.png"
+
+
+def test_sample_templates_include_and_parse_treenode_listnode_nested_lists(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # 1. Download and re-upload Sample .xlsx (includes Two Sum, TreeNode, ListNode, List<List<String>>)
+    xlsx_dl = client.get("/api/admin/templates/questions.xlsx", headers=admin_headers)
+    assert xlsx_dl.status_code == 200
+    xlsx_up = client.post(
+        "/api/admin/question-bank/upload",
+        headers=admin_headers,
+        files={
+            "file": (
+                "sample.xlsx",
+                xlsx_dl.content,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"default_subject": "General", "default_topic": "General"},
+    )
+    assert xlsx_up.status_code == 201, xlsx_up.text
+    xlsx_coding_titles = {
+        item["payload"]["title"]
+        for item in xlsx_up.json()["items"]
+        if item["question_type"] == "coding"
+    }
+    assert {
+        "Two Sum",
+        "Binary Tree Level Order Traversal",
+        "Reverse Linked List",
+        "Group Anagrams",
+    }.issubset(xlsx_coding_titles)
+
+    # 2. Download and re-upload Sample .docx (includes TreeNode, ListNode, List<List<String>>, MCQ)
+    docx_dl = client.get("/api/admin/templates/questions.docx", headers=admin_headers)
+    assert docx_dl.status_code == 200
+    docx_up = client.post(
+        "/api/admin/question-bank/upload",
+        headers=admin_headers,
+        files={
+            "file": (
+                "sample.docx",
+                docx_dl.content,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+        data={"default_subject": "General", "default_topic": "General"},
+    )
+    assert docx_up.status_code == 201, docx_up.text
+    docx_coding_titles = {
+        item["payload"]["title"]
+        for item in docx_up.json()["items"]
+        if item["question_type"] == "coding"
+    }
+    assert {
+        "Two Sum",
+        "Binary Tree Level Order Traversal",
+        "Reverse Linked List",
+        "Group Anagrams",
+    }.issubset(docx_coding_titles)
+
+
+def test_arbitrary_unrestricted_java_types_supported(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # Previously blocked arbitrary combinations should now be accepted seamlessly
+    res = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Java Coding",
+            "topic": "Graphs & Trees",
+            "question_type": "coding",
+            "prompt": "Solve arbitrary generic & array structures.",
+            "marks": 15,
+            "payload": {
+                "title": "Arbitrary Nested Return & Params",
+                "difficulty": "Hard",
+                "description": "Uses Map<String, List<TreeNode>>, char[][], Set<List<Integer>>, and ListNode[].",
+                "example_testcases": [{"input": "grid=[[\"a\",\"b\"]]", "output": "{}"}],
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "solveComplex",
+                    "returnType": "Map<String, List<TreeNode>>",
+                    "params": [
+                        {"name": "grid", "type": "char[][]"},
+                        {"name": "lists", "type": "ListNode[]"},
+                        {"name": "seen", "type": "Set<List<Integer>>"},
+                        {"name": "flag", "type": "boolean[]"},
+                    ],
+                    "comparison": "exact",
+                },
+                "solution": "class Solution { public Map<String, List<TreeNode>> solveComplex(char[][] grid, ListNode[] lists, Set<List<Integer>> seen, boolean[] flag) { return new HashMap<>(); } }",
+                "input_testcases": [
+                    {
+                        "label": "Sample 1",
+                        "input": {"grid": [["a", "b"]], "lists": [[1, 2]], "seen": [[1, 2]], "flag": [True]},
+                        "expected": {},
+                        "is_sample": True,
+                    }
+                ],
+            },
+        },
+    )
+    assert res.status_code == 201, res.text
+    created = res.json()
+    assert created["payload"]["method_definition"]["returnType"] == "Map<String, List<TreeNode>>"
+    assert "public class TreeNode" in created["payload"]["method_definition"]["starter_code"]
+    assert "public class ListNode" in created["payload"]["method_definition"]["starter_code"]
+
+    # Reject void parameters and invalid syntax injection
+    bad = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Java Coding",
+            "topic": "Bad",
+            "question_type": "coding",
+            "prompt": "Bad sig",
+            "marks": 5,
+            "payload": {
+                "title": "Bad",
+                "difficulty": "Easy",
+                "description": "Bad",
+                "example_testcases": [],
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "bad",
+                    "returnType": "int",
+                    "params": [{"name": "x", "type": "void"}],
+                },
+                "solution": "class Solution { public int bad() { return 0; } }",
+                "input_testcases": [{"label": "S1", "input": {}, "expected": 0, "is_sample": True}],
+            },
+        },
+    )
+    assert bad.status_code in (400, 422)
