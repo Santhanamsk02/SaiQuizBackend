@@ -327,6 +327,34 @@ class StudentLeaderboardResponse(BaseModel):
     entries: List[StudentLeaderboardEntryOut]
 
 
+class StudentPracticeSubmissionDetailOut(BaseModel):
+    student_id: int
+    student_name: str
+    bank_item_id: int
+    question_type: str = "coding"
+    title: str
+    prompt: str
+    description: str = ""
+    topic: str
+    difficulty: str
+    marks: float
+    recommended_minutes: int
+    database_key: str = ""
+    database_name: str = ""
+    constraints: List[str] = Field(default_factory=list)
+    example_testcases: List[Dict[str, Any]] = Field(default_factory=list)
+    language: str = "java"
+    status: str
+    code: Optional[str] = None
+    best_passed_count: int = 0
+    total_count: int = 0
+    attempts_count: int = 0
+    best_elapsed_seconds: Optional[int] = None
+    last_elapsed_seconds: int = 0
+    solved_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
 class McqPracticeCheckRequest(BaseModel):
     answer: Any = None
 

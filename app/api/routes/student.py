@@ -48,6 +48,7 @@ from app.schemas.student import (
     StudentAttemptSummaryOut,
     StudentLeaderboardEntryOut,
     StudentLeaderboardResponse,
+    StudentPracticeSubmissionDetailOut,
     StudentProfileHeatmapDayOut,
     StudentProfileResponse,
     StudentProfileUpdateRequest,
@@ -1784,6 +1785,97 @@ def get_peer_student_profile(
         viewer_student_id=student.id,
         db=db,
         include_private_contact=(target_student.id == student.id),
+    )
+
+
+@router.get(
+    "/leaderboard/{target_student_id}/submissions/{bank_item_id}",
+    response_model=StudentPracticeSubmissionDetailOut,
+)
+def get_student_practice_submission_detail(
+    target_student_id: int,
+    bank_item_id: int,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    target_student = (
+        db.query(User)
+        .filter(
+            User.id == target_student_id,
+            User.role == "student",
+            User.is_active == True,  # noqa: E712
+        )
+        .first()
+    )
+    if not target_student:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Student profile not found.",
+        )
+
+    item = (
+        db.query(QuestionBankItem)
+        .filter(
+            QuestionBankItem.id == bank_item_id,
+            QuestionBankItem.question_type.in_(["coding", "sql"]),
+        )
+        .first()
+    )
+    if not item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Practice problem not found.",
+        )
+
+    prog = (
+        db.query(CodingPracticeProgress)
+        .filter(
+            CodingPracticeProgress.student_id == target_student.id,
+            CodingPracticeProgress.bank_item_id == item.id,
+        )
+        .first()
+    )
+    if not prog or prog.status == "unanswered":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No recorded submission for this student on this problem.",
+        )
+
+    title, t_name, _, diff, rec_mins, tc_count, _ = _extract_practice_meta(item)
+    payload = item.payload or {}
+    db_k = str(payload.get("database_key") or "").strip().lower()
+    db_n = str(payload.get("database_name") or "").strip()
+    examples_raw = payload.get("example_testcases") or []
+    clean_examples = [ex for ex in examples_raw if isinstance(ex, dict)][:4]
+    constraints_raw = payload.get("constraints") or []
+    clean_constraints = [str(c) for c in constraints_raw if c]
+
+    return StudentPracticeSubmissionDetailOut(
+        student_id=target_student.id,
+        student_name=target_student.name,
+        bank_item_id=item.id,
+        question_type=item.question_type,
+        title=title,
+        prompt=item.prompt or title,
+        description=str(payload.get("description") or item.prompt or ""),
+        topic=t_name,
+        difficulty=diff,
+        marks=float(item.marks),
+        recommended_minutes=rec_mins,
+        database_key=db_k,
+        database_name=db_n,
+        constraints=clean_constraints,
+        example_testcases=clean_examples,
+        language="sql" if item.question_type == "sql" else "java",
+        status=prog.status,
+        code=prog.last_code,
+        best_passed_count=prog.best_passed_count or 0,
+        total_count=prog.total_count or tc_count,
+        attempts_count=prog.attempts_count or 0,
+        best_elapsed_seconds=prog.best_elapsed_seconds,
+        last_elapsed_seconds=prog.last_elapsed_seconds or 0,
+        solved_at=_ensure_utc(prog.solved_at),
+        updated_at=_ensure_utc(prog.updated_at),
     )
 
 
