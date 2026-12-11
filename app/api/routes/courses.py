@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, Up
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import require_admin, require_student
+from app.api.routes.student import _serialize_assignment_out
 from app.db.session import get_db
 from app.models.entities import (
     Course,
@@ -13,6 +14,9 @@ from app.models.entities import (
     CourseTopic,
     CourseUnitProgress,
     QuestionBankItem,
+    Quiz,
+    QuizAssignment,
+    QuizAttempt,
     User,
 )
 from app.schemas.courses import (
@@ -24,6 +28,7 @@ from app.schemas.courses import (
     CourseSubtopicOut,
     CourseSummaryOut,
     CourseTopicOut,
+    CourseUnitQuizSummaryOut,
     CourseUpdateRequest,
     ParsedBlocksDocOut,
     SubtopicCreateRequest,
@@ -32,11 +37,13 @@ from app.schemas.courses import (
     TopicUpdateRequest,
     UnitCompletionToggleRequest,
 )
+from app.schemas.student import StudentAssignmentOut
 from app.services.course_doc_import import (
     build_course_blocks_sample_docx_bytes,
     parse_content_blocks_document,
 )
 from app.services.grading import build_student_question_view
+from app.services.sections import compute_sections_effective_count
 
 router = APIRouter(tags=["Courses & LMS"])
 
@@ -125,6 +132,64 @@ def _clean_str_list(items: Optional[List[str]]) -> List[str]:
     return [str(s).strip() for s in (items or []) if str(s or "").strip()]
 
 
+def _collect_quiz_ids_from_course(course: Course) -> List[int]:
+    qids: List[int] = []
+    for topic in course.topics or []:
+        if getattr(topic, "quiz_id", None) is not None:
+            qids.append(int(topic.quiz_id))
+        for sub in topic.subtopics or []:
+            if getattr(sub, "quiz_id", None) is not None:
+                qids.append(int(sub.quiz_id))
+    return list({qid for qid in qids})
+
+
+def _serialize_unit_quiz(
+    quiz: Optional[Quiz],
+    assignment: Optional[QuizAssignment] = None,
+) -> Optional[CourseUnitQuizSummaryOut]:
+    if not quiz:
+        return None
+    questions = list(quiz.questions or [])
+    pool_count = len(questions)
+    raw_sections = [s for s in (quiz.sections or []) if isinstance(s, dict)]
+    if quiz.questions_to_ask:
+        effective_count = min(quiz.questions_to_ask, pool_count)
+    elif raw_sections:
+        effective_count = compute_sections_effective_count(raw_sections, questions)
+    else:
+        effective_count = pool_count
+
+    max_attempts = quiz.max_attempts or 1
+    attempts = sorted(assignment.attempts or [], key=lambda att: att.attempt_number) if assignment else []
+    in_progress_att = next((att for att in attempts if att.status == "in_progress"), None)
+    finished_atts = [att for att in attempts if att.status != "in_progress"]
+    attempts_used = len(finished_atts)
+    latest_finished = finished_atts[-1] if finished_atts else None
+    can_start_new = bool(in_progress_att is not None or attempts_used < max_attempts)
+
+    return CourseUnitQuizSummaryOut(
+        id=quiz.id,
+        title=quiz.title,
+        description=quiz.description,
+        duration_minutes=quiz.duration_minutes,
+        passing_percentage=float(quiz.passing_percentage),
+        max_violations=quiz.max_violations,
+        show_answer=bool(quiz.show_answer),
+        questions_to_ask=quiz.questions_to_ask,
+        effective_question_count=effective_count,
+        question_count=pool_count,
+        max_attempts=max_attempts,
+        total_marks=round(sum(float(q.marks) for q in questions), 2),
+        student_assignment_id=assignment.id if assignment else None,
+        attempts_used=attempts_used,
+        has_in_progress_attempt=in_progress_att is not None,
+        can_start_new_attempt=can_start_new,
+        latest_attempt_id=(in_progress_att.id if in_progress_att else (latest_finished.id if latest_finished else None)),
+        latest_percentage=latest_finished.percentage if latest_finished else None,
+        latest_passed=latest_finished.passed if latest_finished else None,
+    )
+
+
 def _compute_course_stats(
     course: Course,
     unit_progress_map: Optional[Dict[Tuple[str, int], CourseUnitProgress]] = None,
@@ -137,8 +202,13 @@ def _compute_course_stats(
     blocks_count = sum(len(t.content_blocks or []) for t in topics) + sum(
         len(s.content_blocks or []) for t in topics for s in (t.subtopics or [])
     )
-    questions_count = sum(len(t.attached_questions or []) for t in topics) + sum(
-        len(s.attached_questions or []) for t in topics for s in (t.subtopics or [])
+    questions_count = sum(
+        len(t.quiz.questions or []) if getattr(t, "quiz", None) else len(t.attached_questions or [])
+        for t in topics
+    ) + sum(
+        len(s.quiz.questions or []) if getattr(s, "quiz", None) else len(s.attached_questions or [])
+        for t in topics
+        for s in (t.subtopics or [])
     )
 
     total_units = len(topics) + subtopics_count
@@ -218,6 +288,29 @@ def _build_course_detail(
         for bitem in db.query(QuestionBankItem).filter(QuestionBankItem.id.in_(bank_ids)).all():
             bank_map[bitem.id] = bitem
 
+    quiz_ids = _collect_quiz_ids_from_course(course)
+    quiz_map: Dict[int, Quiz] = {}
+    assignment_by_quiz: Dict[int, QuizAssignment] = {}
+    if quiz_ids:
+        for qz in (
+            db.query(Quiz)
+            .options(selectinload(Quiz.questions))
+            .filter(Quiz.id.in_(quiz_ids))
+            .all()
+        ):
+            quiz_map[qz.id] = qz
+        if student_id is not None:
+            for assg in (
+                db.query(QuizAssignment)
+                .options(selectinload(QuizAssignment.attempts))
+                .filter(
+                    QuizAssignment.student_id == student_id,
+                    QuizAssignment.quiz_id.in_(quiz_ids),
+                )
+                .all()
+            ):
+                assignment_by_quiz[assg.quiz_id] = assg
+
     unit_progress_map: Dict[Tuple[str, int], CourseUnitProgress] = {}
     course_completion: Optional[CourseCompletion] = None
     if student_id is not None:
@@ -241,6 +334,8 @@ def _build_course_detail(
         subs_out: List[CourseSubtopicOut] = []
         for s in sorted(t.subtopics or [], key=lambda x: (x.order_index, x.id)):
             s_prog = unit_progress_map.get(("subtopic", s.id))
+            s_quiz_id = getattr(s, "quiz_id", None)
+            s_quiz = quiz_map.get(s_quiz_id) if s_quiz_id else None
             subs_out.append(
                 CourseSubtopicOut(
                     id=s.id,
@@ -252,10 +347,16 @@ def _build_course_detail(
                     attached_questions=_hydrate_attached_questions(
                         s.attached_questions or [], bank_map, for_student=for_student
                     ),
+                    quiz_id=s_quiz.id if s_quiz else None,
+                    course_quiz=_serialize_unit_quiz(
+                        s_quiz, assignment_by_quiz.get(s_quiz.id) if s_quiz else None
+                    ),
                     is_completed=bool(s_prog and s_prog.is_completed),
                     completed_at=_ensure_utc(s_prog.completed_at) if (s_prog and s_prog.is_completed) else None,
                 )
             )
+        t_quiz_id = getattr(t, "quiz_id", None)
+        t_quiz = quiz_map.get(t_quiz_id) if t_quiz_id else None
         topics_out.append(
             CourseTopicOut(
                 id=t.id,
@@ -267,6 +368,10 @@ def _build_course_detail(
                 content_blocks=list(t.content_blocks or []),
                 attached_questions=_hydrate_attached_questions(
                     t.attached_questions or [], bank_map, for_student=for_student
+                ),
+                quiz_id=t_quiz.id if t_quiz else None,
+                course_quiz=_serialize_unit_quiz(
+                    t_quiz, assignment_by_quiz.get(t_quiz.id) if t_quiz else None
                 ),
                 subtopics=subs_out,
                 is_completed=bool(t_prog and t_prog.is_completed),
@@ -295,7 +400,13 @@ def list_admin_courses(
 ):
     courses = (
         db.query(Course)
-        .options(selectinload(Course.topics).selectinload(CourseTopic.subtopics))
+        .options(
+            selectinload(Course.topics).selectinload(CourseTopic.quiz).selectinload(Quiz.questions),
+            selectinload(Course.topics)
+            .selectinload(CourseTopic.subtopics)
+            .selectinload(CourseSubtopic.quiz)
+            .selectinload(Quiz.questions),
+        )
         .order_by(Course.updated_at.desc(), Course.id.desc())
         .all()
     )
@@ -521,6 +632,11 @@ def create_course_topic(
         if payload.order_index is not None
         else max([t.order_index for t in course.topics] + [-1]) + 1
     )
+    if payload.quiz_id is not None:
+        quiz_exists = db.query(Quiz.id).filter(Quiz.id == payload.quiz_id).first()
+        if not quiz_exists:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Linked quiz not found.")
+
     topic = CourseTopic(
         course_id=course_id,
         title=clean_title,
@@ -529,10 +645,16 @@ def create_course_topic(
         is_published=payload.is_published,
         content_blocks=[b.model_dump() for b in payload.content_blocks],
         attached_questions=[q.model_dump() for q in payload.attached_questions],
+        quiz_id=payload.quiz_id,
     )
     db.add(topic)
     db.commit()
     db.refresh(topic)
+    linked_quiz = (
+        db.query(Quiz).options(selectinload(Quiz.questions)).filter(Quiz.id == topic.quiz_id).first()
+        if topic.quiz_id
+        else None
+    )
     return CourseTopicOut(
         id=topic.id,
         course_id=topic.course_id,
@@ -542,6 +664,8 @@ def create_course_topic(
         is_published=bool(topic.is_published),
         content_blocks=list(topic.content_blocks or []),
         attached_questions=list(topic.attached_questions or []),
+        quiz_id=topic.quiz_id,
+        course_quiz=_serialize_unit_quiz(linked_quiz),
         subtopics=[],
     )
 
@@ -574,6 +698,12 @@ def update_course_topic(
         topic.content_blocks = [b.model_dump() for b in payload.content_blocks]
     if payload.attached_questions is not None:
         topic.attached_questions = [q.model_dump() for q in payload.attached_questions]
+    if "quiz_id" in payload.model_fields_set:
+        if payload.quiz_id is not None:
+            quiz_exists = db.query(Quiz.id).filter(Quiz.id == payload.quiz_id).first()
+            if not quiz_exists:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Linked quiz not found.")
+        topic.quiz_id = payload.quiz_id
 
     db.commit()
     db.refresh(topic)
@@ -591,6 +721,15 @@ def update_course_topic(
         if bank_ids
         else {}
     )
+    all_qids = [qid for qid in ([topic.quiz_id] + [s.quiz_id for s in (topic.subtopics or [])]) if qid is not None]
+    quiz_map = (
+        {
+            qz.id: qz
+            for qz in db.query(Quiz).options(selectinload(Quiz.questions)).filter(Quiz.id.in_(list(set(all_qids)))).all()
+        }
+        if all_qids
+        else {}
+    )
     return CourseTopicOut(
         id=topic.id,
         course_id=topic.course_id,
@@ -600,6 +739,8 @@ def update_course_topic(
         is_published=bool(topic.is_published),
         content_blocks=list(topic.content_blocks or []),
         attached_questions=_hydrate_attached_questions(topic.attached_questions or [], bank_map),
+        quiz_id=topic.quiz_id,
+        course_quiz=_serialize_unit_quiz(quiz_map.get(topic.quiz_id)) if topic.quiz_id else None,
         subtopics=[
             CourseSubtopicOut(
                 id=s.id,
@@ -609,6 +750,8 @@ def update_course_topic(
                 order_index=s.order_index,
                 content_blocks=list(s.content_blocks or []),
                 attached_questions=_hydrate_attached_questions(s.attached_questions or [], bank_map),
+                quiz_id=s.quiz_id,
+                course_quiz=_serialize_unit_quiz(quiz_map.get(s.quiz_id)) if s.quiz_id else None,
             )
             for s in sorted(topic.subtopics or [], key=lambda x: (x.order_index, x.id))
         ],
@@ -682,6 +825,11 @@ def create_course_subtopic(
         if payload.order_index is not None
         else max([s.order_index for s in topic.subtopics] + [-1]) + 1
     )
+    if payload.quiz_id is not None:
+        quiz_exists = db.query(Quiz.id).filter(Quiz.id == payload.quiz_id).first()
+        if not quiz_exists:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Linked quiz not found.")
+
     sub = CourseSubtopic(
         topic_id=topic_id,
         title=clean_title,
@@ -689,10 +837,16 @@ def create_course_subtopic(
         order_index=next_idx,
         content_blocks=[b.model_dump() for b in payload.content_blocks],
         attached_questions=[q.model_dump() for q in payload.attached_questions],
+        quiz_id=payload.quiz_id,
     )
     db.add(sub)
     db.commit()
     db.refresh(sub)
+    linked_quiz = (
+        db.query(Quiz).options(selectinload(Quiz.questions)).filter(Quiz.id == sub.quiz_id).first()
+        if sub.quiz_id
+        else None
+    )
     return CourseSubtopicOut(
         id=sub.id,
         topic_id=sub.topic_id,
@@ -701,6 +855,8 @@ def create_course_subtopic(
         order_index=sub.order_index,
         content_blocks=list(sub.content_blocks or []),
         attached_questions=list(sub.attached_questions or []),
+        quiz_id=sub.quiz_id,
+        course_quiz=_serialize_unit_quiz(linked_quiz),
     )
 
 
@@ -725,6 +881,12 @@ def update_course_subtopic(
         sub.content_blocks = [b.model_dump() for b in payload.content_blocks]
     if payload.attached_questions is not None:
         sub.attached_questions = [q.model_dump() for q in payload.attached_questions]
+    if "quiz_id" in payload.model_fields_set:
+        if payload.quiz_id is not None:
+            quiz_exists = db.query(Quiz.id).filter(Quiz.id == payload.quiz_id).first()
+            if not quiz_exists:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Linked quiz not found.")
+        sub.quiz_id = payload.quiz_id
 
     db.commit()
     db.refresh(sub)
@@ -738,6 +900,11 @@ def update_course_subtopic(
         if bank_ids
         else {}
     )
+    linked_quiz = (
+        db.query(Quiz).options(selectinload(Quiz.questions)).filter(Quiz.id == sub.quiz_id).first()
+        if sub.quiz_id
+        else None
+    )
     return CourseSubtopicOut(
         id=sub.id,
         topic_id=sub.topic_id,
@@ -746,6 +913,8 @@ def update_course_subtopic(
         order_index=sub.order_index,
         content_blocks=list(sub.content_blocks or []),
         attached_questions=_hydrate_attached_questions(sub.attached_questions or [], bank_map),
+        quiz_id=sub.quiz_id,
+        course_quiz=_serialize_unit_quiz(linked_quiz),
     )
 
 
@@ -781,7 +950,13 @@ def list_student_courses(
 ):
     query = (
         db.query(Course)
-        .options(selectinload(Course.topics).selectinload(CourseTopic.subtopics))
+        .options(
+            selectinload(Course.topics).selectinload(CourseTopic.quiz).selectinload(Quiz.questions),
+            selectinload(Course.topics)
+            .selectinload(CourseTopic.subtopics)
+            .selectinload(CourseSubtopic.quiz)
+            .selectinload(Quiz.questions),
+        )
         .filter(Course.is_published == True)  # noqa: E712
         .order_by(Course.updated_at.desc(), Course.id.desc())
     )
@@ -929,6 +1104,86 @@ def toggle_course_unit_progress(
     return _serialize_course_progress(course, student.id, db)
 
 
+@router.post("/student/courses/{course_id}/units/{unit_type}/{unit_id}/quiz/open", response_model=StudentAssignmentOut)
+def open_course_unit_quiz(
+    course_id: int,
+    unit_type: str,
+    unit_id: int,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    if unit_type not in {"topic", "subtopic"}:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid unit_type.")
+
+    course = (
+        db.query(Course)
+        .options(selectinload(Course.topics).selectinload(CourseTopic.subtopics))
+        .filter(Course.id == course_id, Course.is_published == True)  # noqa: E712
+        .first()
+    )
+    if not course:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found.")
+
+    published_topics = [t for t in course.topics if t.is_published]
+    target_quiz_id: Optional[int] = None
+    if unit_type == "topic":
+        topic = next((t for t in published_topics if t.id == unit_id), None)
+        if not topic:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Topic not found in this course.")
+        target_quiz_id = topic.quiz_id
+    else:
+        sub = next(
+            (s for t in published_topics for s in (t.subtopics or []) if s.id == unit_id),
+            None,
+        )
+        if not sub:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subtopic not found in this course.")
+        target_quiz_id = sub.quiz_id
+
+    if not target_quiz_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No course quiz attached to this lesson.")
+
+    quiz = (
+        db.query(Quiz)
+        .options(selectinload(Quiz.questions))
+        .filter(Quiz.id == target_quiz_id)
+        .first()
+    )
+    if not quiz:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course quiz not found.")
+    if not quiz.questions:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This course quiz has no questions yet.")
+
+    assignment = (
+        db.query(QuizAssignment)
+        .options(
+            selectinload(QuizAssignment.quiz).selectinload(Quiz.questions),
+            selectinload(QuizAssignment.attempts).selectinload(QuizAttempt.quiz).selectinload(Quiz.questions),
+        )
+        .filter(QuizAssignment.quiz_id == quiz.id, QuizAssignment.student_id == student.id)
+        .first()
+    )
+    if not assignment:
+        assignment = QuizAssignment(
+            quiz_id=quiz.id,
+            student_id=student.id,
+            assigned_by_id=quiz.created_by_id or student.id,
+            status="pending",
+        )
+        db.add(assignment)
+        db.commit()
+        assignment = (
+            db.query(QuizAssignment)
+            .options(
+                selectinload(QuizAssignment.quiz).selectinload(Quiz.questions),
+                selectinload(QuizAssignment.attempts).selectinload(QuizAttempt.quiz).selectinload(Quiz.questions),
+            )
+            .filter(QuizAssignment.id == assignment.id)
+            .first()
+        )
+    return _serialize_assignment_out(assignment, db)
+
+
 @router.post("/student/courses/{course_id}/complete", response_model=CourseProgressResponse)
 def toggle_course_completion(
     course_id: int,
@@ -965,3 +1220,83 @@ def toggle_course_completion(
         )
     db.commit()
     return _serialize_course_progress(course, student.id, db)
+
+
+@router.post("/student/courses/{course_id}/units/{unit_type}/{unit_id}/quiz/open", response_model=StudentAssignmentOut)
+def open_course_unit_quiz(
+    course_id: int,
+    unit_type: str,
+    unit_id: int,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    if unit_type not in {"topic", "subtopic"}:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid unit_type.")
+
+    course = (
+        db.query(Course)
+        .options(selectinload(Course.topics).selectinload(CourseTopic.subtopics))
+        .filter(Course.id == course_id, Course.is_published == True)  # noqa: E712
+        .first()
+    )
+    if not course:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found.")
+
+    published_topics = [t for t in course.topics if t.is_published]
+    target_quiz_id: Optional[int] = None
+    if unit_type == "topic":
+        topic = next((t for t in published_topics if t.id == unit_id), None)
+        if not topic:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Topic not found in this course.")
+        target_quiz_id = topic.quiz_id
+    else:
+        sub = next(
+            (s for t in published_topics for s in (t.subtopics or []) if s.id == unit_id),
+            None,
+        )
+        if not sub:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subtopic not found in this course.")
+        target_quiz_id = sub.quiz_id
+
+    if not target_quiz_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No course quiz attached to this lesson.")
+
+    quiz = (
+        db.query(Quiz)
+        .options(selectinload(Quiz.questions))
+        .filter(Quiz.id == target_quiz_id)
+        .first()
+    )
+    if not quiz:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course quiz not found.")
+    if not quiz.questions:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This course quiz has no questions yet.")
+
+    assignment = (
+        db.query(QuizAssignment)
+        .options(
+            selectinload(QuizAssignment.quiz).selectinload(Quiz.questions),
+            selectinload(QuizAssignment.attempts).selectinload(QuizAttempt.quiz).selectinload(Quiz.questions),
+        )
+        .filter(QuizAssignment.quiz_id == quiz.id, QuizAssignment.student_id == student.id)
+        .first()
+    )
+    if not assignment:
+        assignment = QuizAssignment(
+            quiz_id=quiz.id,
+            student_id=student.id,
+            assigned_by_id=quiz.created_by_id or student.id,
+            status="pending",
+        )
+        db.add(assignment)
+        db.commit()
+        assignment = (
+            db.query(QuizAssignment)
+            .options(
+                selectinload(QuizAssignment.quiz).selectinload(Quiz.questions),
+                selectinload(QuizAssignment.attempts).selectinload(QuizAttempt.quiz).selectinload(Quiz.questions),
+            )
+            .filter(QuizAssignment.id == assignment.id)
+            .first()
+        )
+    return _serialize_assignment_out(assignment, db)

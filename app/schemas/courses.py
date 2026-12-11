@@ -76,6 +76,7 @@ class TopicCreateRequest(BaseModel):
     is_published: bool = True
     content_blocks: List[ContentBlockSchema] = Field(default_factory=list)
     attached_questions: List[AttachedCourseQuestionSchema] = Field(default_factory=list)
+    quiz_id: Optional[int] = None
 
 
 class TopicUpdateRequest(BaseModel):
@@ -85,6 +86,7 @@ class TopicUpdateRequest(BaseModel):
     is_published: Optional[bool] = None
     content_blocks: Optional[List[ContentBlockSchema]] = None
     attached_questions: Optional[List[AttachedCourseQuestionSchema]] = None
+    quiz_id: Optional[int] = None
 
 
 class CourseReorderRequest(BaseModel):
@@ -98,6 +100,7 @@ class SubtopicCreateRequest(BaseModel):
     order_index: Optional[int] = None
     content_blocks: List[ContentBlockSchema] = Field(default_factory=list)
     attached_questions: List[AttachedCourseQuestionSchema] = Field(default_factory=list)
+    quiz_id: Optional[int] = None
 
 
 class SubtopicUpdateRequest(BaseModel):
@@ -106,6 +109,29 @@ class SubtopicUpdateRequest(BaseModel):
     order_index: Optional[int] = None
     content_blocks: Optional[List[ContentBlockSchema]] = None
     attached_questions: Optional[List[AttachedCourseQuestionSchema]] = None
+    quiz_id: Optional[int] = None
+
+
+class CourseUnitQuizSummaryOut(BaseModel):
+    id: int
+    title: str
+    description: Optional[str] = None
+    duration_minutes: int
+    passing_percentage: float
+    max_violations: int
+    show_answer: bool = True
+    questions_to_ask: Optional[int] = None
+    effective_question_count: int = 0
+    question_count: int = 0
+    max_attempts: int = 1
+    total_marks: float = 0.0
+    student_assignment_id: Optional[int] = None
+    attempts_used: int = 0
+    has_in_progress_attempt: bool = False
+    can_start_new_attempt: bool = True
+    latest_attempt_id: Optional[int] = None
+    latest_percentage: Optional[float] = None
+    latest_passed: Optional[bool] = None
 
 
 class CourseSubtopicOut(BaseModel):
@@ -116,6 +142,8 @@ class CourseSubtopicOut(BaseModel):
     order_index: int
     content_blocks: List[Dict[str, Any]] = Field(default_factory=list)
     attached_questions: List[Dict[str, Any]] = Field(default_factory=list)
+    quiz_id: Optional[int] = None
+    course_quiz: Optional[CourseUnitQuizSummaryOut] = None
     is_completed: bool = False
     completed_at: Optional[datetime] = None
 
@@ -129,6 +157,8 @@ class CourseTopicOut(BaseModel):
     is_published: bool = True
     content_blocks: List[Dict[str, Any]] = Field(default_factory=list)
     attached_questions: List[Dict[str, Any]] = Field(default_factory=list)
+    quiz_id: Optional[int] = None
+    course_quiz: Optional[CourseUnitQuizSummaryOut] = None
     subtopics: List[CourseSubtopicOut] = Field(default_factory=list)
     is_completed: bool = False
     completed_at: Optional[datetime] = None

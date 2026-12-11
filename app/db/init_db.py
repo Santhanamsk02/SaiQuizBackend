@@ -18,6 +18,7 @@ def _ensure_missing_columns() -> None:
             ("questions_to_ask", "INTEGER"),
             ("max_attempts", "INTEGER NOT NULL DEFAULT 1"),
             ("show_answer", "BOOLEAN NOT NULL DEFAULT 0" if is_sqlite else "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("is_course_quiz", "BOOLEAN NOT NULL DEFAULT 0" if is_sqlite else "BOOLEAN NOT NULL DEFAULT FALSE"),
             ("sections", "TEXT NOT NULL DEFAULT '[]'" if is_sqlite else "JSONB NOT NULL DEFAULT '[]'::jsonb"),
         ],
         "questions": [
@@ -42,9 +43,11 @@ def _ensure_missing_columns() -> None:
         ],
         "course_topics": [
             ("is_published", "BOOLEAN NOT NULL DEFAULT 1" if is_sqlite else "BOOLEAN NOT NULL DEFAULT TRUE"),
+            ("quiz_id", "INTEGER"),
         ],
         "course_subtopics": [
             ("is_published", "BOOLEAN NOT NULL DEFAULT 1" if is_sqlite else "BOOLEAN NOT NULL DEFAULT TRUE"),
+            ("quiz_id", "INTEGER"),
         ],
     }
 

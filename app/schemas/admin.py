@@ -796,6 +796,7 @@ class QuizCreate(BaseModel):
     max_violations: int = Field(default=3, ge=1, le=10)
     shuffle_questions: bool = False
     show_answer: bool = False
+    is_course_quiz: bool = False
     questions_to_ask: Optional[int] = Field(default=None, ge=1, le=5000)
     max_attempts: int = Field(default=1, ge=1, le=100)
     sections: List[QuizSectionIn] = Field(default_factory=list)
@@ -830,6 +831,7 @@ class QuizUpdate(BaseModel):
     max_violations: Optional[int] = Field(default=None, ge=1, le=10)
     shuffle_questions: Optional[bool] = None
     show_answer: Optional[bool] = None
+    is_course_quiz: Optional[bool] = None
     questions_to_ask: Optional[int] = Field(default=None, ge=1, le=5000)
     max_attempts: Optional[int] = Field(default=None, ge=1, le=100)
     sections: Optional[List[QuizSectionIn]] = None
@@ -845,6 +847,7 @@ class QuizSummaryOut(BaseModel):
     max_violations: int
     shuffle_questions: bool
     show_answer: bool = False
+    is_course_quiz: bool = False
     questions_to_ask: Optional[int] = None
     effective_question_count: int
     max_attempts: int

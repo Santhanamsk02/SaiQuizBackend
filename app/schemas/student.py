@@ -25,6 +25,7 @@ class StudentAssignmentOut(BaseModel):
     passing_percentage: float
     max_violations: int
     show_answer: bool = False
+    is_course_quiz: bool = False
     question_count: int
     questions_to_ask: Optional[int] = None
     effective_question_count: int
@@ -60,6 +61,7 @@ class StartAttemptResponse(BaseModel):
     passing_percentage: float
     max_violations: int
     show_answer: bool = False
+    is_course_quiz: bool = False
     violation_count: int
     status: str
     started_at: datetime

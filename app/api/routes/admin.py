@@ -130,6 +130,7 @@ def _quiz_to_summary(quiz: Quiz) -> QuizSummaryOut:
         max_violations=quiz.max_violations,
         shuffle_questions=quiz.shuffle_questions,
         show_answer=bool(quiz.show_answer),
+        is_course_quiz=bool(getattr(quiz, "is_course_quiz", False)),
         questions_to_ask=quiz.questions_to_ask,
         effective_question_count=effective_count,
         max_attempts=quiz.max_attempts or 1,
@@ -360,6 +361,7 @@ def download_docx_template(_: User = Depends(require_admin)):
 def list_question_bank(
     subject: Optional[str] = Query(default=None),
     topic: Optional[str] = Query(default=None),
+    topics: Optional[List[str]] = Query(default=None),
     question_type: Optional[str] = Query(default=None),
     is_practice: Optional[bool] = Query(default=None),
     search: Optional[str] = Query(default=None),
@@ -396,8 +398,13 @@ def list_question_bank(
     query = db.query(QuestionBankItem)
     if subj_lower:
         query = query.filter(func.lower(QuestionBankItem.subject) == subj_lower)
-    if topic and topic.strip():
-        query = query.filter(func.lower(QuestionBankItem.topic) == topic.strip().lower())
+    topic_filters_lower = {
+        t.strip().lower()
+        for t in ([topic] if topic and topic.strip() else []) + list(topics or [])
+        if t and t.strip()
+    }
+    if topic_filters_lower:
+        query = query.filter(func.lower(QuestionBankItem.topic).in_(list(topic_filters_lower)))
     if type_list:
         if len(type_list) == 1:
             query = query.filter(QuestionBankItem.question_type == type_list[0])
@@ -945,6 +952,7 @@ def create_quiz(
         max_violations=payload.max_violations,
         shuffle_questions=payload.shuffle_questions,
         show_answer=payload.show_answer,
+        is_course_quiz=bool(payload.is_course_quiz),
         questions_to_ask=payload.questions_to_ask,
         max_attempts=payload.max_attempts,
         sections=sections_data,
@@ -1061,6 +1069,8 @@ def update_quiz(
         quiz.shuffle_questions = payload.shuffle_questions
     if payload.show_answer is not None:
         quiz.show_answer = payload.show_answer
+    if payload.is_course_quiz is not None:
+        quiz.is_course_quiz = payload.is_course_quiz
     if payload.max_attempts is not None:
         quiz.max_attempts = payload.max_attempts
     if payload.sections is not None:

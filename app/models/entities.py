@@ -76,6 +76,7 @@ class Quiz(Base):
     max_violations = Column(Integer, nullable=False, default=3)
     shuffle_questions = Column(Boolean, nullable=False, default=False)
     show_answer = Column(Boolean, nullable=False, default=False)
+    is_course_quiz = Column(Boolean, nullable=False, default=False, index=True)
     questions_to_ask = Column(Integer, nullable=True)  # None => ask all questions in pool
     max_attempts = Column(Integer, nullable=False, default=1)
     sections = Column(JSON, nullable=False, default=list)
@@ -282,10 +283,12 @@ class CourseTopic(Base):
     is_published = Column(Boolean, nullable=False, default=True, index=True)
     content_blocks = Column(JSON, nullable=False, default=list)
     attached_questions = Column(JSON, nullable=False, default=list)
+    quiz_id = Column(Integer, ForeignKey("quizzes.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
     course = relationship("Course", back_populates="topics")
+    quiz = relationship("Quiz", foreign_keys=[quiz_id])
     subtopics = relationship(
         "CourseSubtopic",
         back_populates="topic",
@@ -305,10 +308,12 @@ class CourseSubtopic(Base):
     is_published = Column(Boolean, nullable=False, default=True, index=True)
     content_blocks = Column(JSON, nullable=False, default=list)
     attached_questions = Column(JSON, nullable=False, default=list)
+    quiz_id = Column(Integer, ForeignKey("quizzes.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
     topic = relationship("CourseTopic", back_populates="subtopics")
+    quiz = relationship("Quiz", foreign_keys=[quiz_id])
 
 
 class CourseUnitProgress(Base):

@@ -163,6 +163,81 @@ def _check_and_handle_timeout(db: Session, attempt: QuizAttempt) -> bool:
     return False
 
 
+def _serialize_assignment_out(a: QuizAssignment, db: Session) -> StudentAssignmentOut:
+    now = datetime.now(timezone.utc)
+    attempts = sorted(a.attempts or [], key=lambda att: att.attempt_number)
+    for att in attempts:
+        if att.status == "in_progress":
+            _check_and_handle_timeout(db, att)
+
+    quiz = a.quiz
+    questions = quiz.questions or []
+    pool_count = len(questions)
+    effective_count = (
+        min(quiz.questions_to_ask, pool_count) if quiz.questions_to_ask else pool_count
+    )
+    max_attempts = quiz.max_attempts or 1
+    in_progress_att = next((att for att in attempts if att.status == "in_progress"), None)
+    finished_atts = [att for att in attempts if att.status != "in_progress"]
+    attempts_used = len(finished_atts)
+    latest_att = in_progress_att or (finished_atts[-1] if finished_atts else None)
+
+    due_at = _ensure_utc(a.due_at)
+    past_due = bool(due_at and now > due_at)
+    can_start_new = bool(
+        in_progress_att is not None or (attempts_used < max_attempts and not past_due)
+    )
+
+    history = [
+        StudentAttemptSummaryOut(
+            attempt_id=att.id,
+            attempt_number=att.attempt_number,
+            status=att.status,
+            score=att.score,
+            max_score=att.max_score,
+            percentage=att.percentage,
+            passed=att.passed,
+            violation_count=att.violation_count,
+            started_at=_ensure_utc(att.started_at),
+            submitted_at=_ensure_utc(att.submitted_at),
+        )
+        for att in reversed(finished_atts)
+    ]
+
+    return StudentAssignmentOut(
+        assignment_id=a.id,
+        quiz_id=quiz.id,
+        quiz_title=quiz.title,
+        quiz_description=quiz.description,
+        duration_minutes=quiz.duration_minutes,
+        passing_percentage=quiz.passing_percentage,
+        max_violations=quiz.max_violations,
+        show_answer=bool(quiz.show_answer),
+        is_course_quiz=bool(getattr(quiz, "is_course_quiz", False)),
+        question_count=pool_count,
+        questions_to_ask=quiz.questions_to_ask,
+        effective_question_count=effective_count,
+        max_attempts=max_attempts,
+        attempts_used=attempts_used,
+        can_start_new_attempt=can_start_new,
+        has_in_progress_attempt=in_progress_att is not None,
+        total_marks=round(sum(float(q.marks) for q in questions), 2),
+        status=a.status,
+        due_at=due_at,
+        assigned_at=_ensure_utc(a.assigned_at),
+        attempt_id=latest_att.id if latest_att else None,
+        attempt_number=latest_att.attempt_number if latest_att else None,
+        attempt_status=latest_att.status if latest_att else None,
+        score=latest_att.score if latest_att else None,
+        max_score=latest_att.max_score if latest_att else None,
+        percentage=latest_att.percentage if latest_att else None,
+        passed=latest_att.passed if latest_att else None,
+        violation_count=latest_att.violation_count if latest_att else 0,
+        submitted_at=_ensure_utc(latest_att.submitted_at) if latest_att else None,
+        attempt_history=history,
+    )
+
+
 @router.get("/assignments", response_model=List[StudentAssignmentOut])
 def list_my_assignments(
     student: User = Depends(require_student),
@@ -170,91 +245,42 @@ def list_my_assignments(
 ):
     assignments = (
         db.query(QuizAssignment)
+        .join(Quiz, QuizAssignment.quiz_id == Quiz.id)
         .options(
             selectinload(QuizAssignment.quiz).selectinload(Quiz.questions),
             selectinload(QuizAssignment.attempts).selectinload(QuizAttempt.quiz).selectinload(Quiz.questions),
         )
-        .filter(QuizAssignment.student_id == student.id)
+        .filter(
+            QuizAssignment.student_id == student.id,
+            Quiz.is_course_quiz == False,  # noqa: E712
+        )
         .order_by(QuizAssignment.assigned_at.desc())
         .all()
     )
+    return [_serialize_assignment_out(a, db) for a in assignments]
 
-    now = datetime.now(timezone.utc)
-    result: List[StudentAssignmentOut] = []
-    for a in assignments:
-        attempts = sorted(a.attempts or [], key=lambda att: att.attempt_number)
-        for att in attempts:
-            if att.status == "in_progress":
-                _check_and_handle_timeout(db, att)
 
-        quiz = a.quiz
-        questions = quiz.questions or []
-        pool_count = len(questions)
-        effective_count = (
-            min(quiz.questions_to_ask, pool_count) if quiz.questions_to_ask else pool_count
+@router.get("/assignments/{assignment_id}", response_model=StudentAssignmentOut)
+def get_my_assignment_detail(
+    assignment_id: int,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    assignment = (
+        db.query(QuizAssignment)
+        .options(
+            selectinload(QuizAssignment.quiz).selectinload(Quiz.questions),
+            selectinload(QuizAssignment.attempts).selectinload(QuizAttempt.quiz).selectinload(Quiz.questions),
         )
-        max_attempts = quiz.max_attempts or 1
-        in_progress_att = next((att for att in attempts if att.status == "in_progress"), None)
-        finished_atts = [att for att in attempts if att.status != "in_progress"]
-        attempts_used = len(finished_atts)
-        latest_att = in_progress_att or (finished_atts[-1] if finished_atts else None)
-
-        due_at = _ensure_utc(a.due_at)
-        past_due = bool(due_at and now > due_at)
-        can_start_new = bool(
-            in_progress_att is not None or (attempts_used < max_attempts and not past_due)
+        .filter(
+            QuizAssignment.id == assignment_id,
+            QuizAssignment.student_id == student.id,
         )
-
-        history = [
-            StudentAttemptSummaryOut(
-                attempt_id=att.id,
-                attempt_number=att.attempt_number,
-                status=att.status,
-                score=att.score,
-                max_score=att.max_score,
-                percentage=att.percentage,
-                passed=att.passed,
-                violation_count=att.violation_count,
-                started_at=_ensure_utc(att.started_at),
-                submitted_at=_ensure_utc(att.submitted_at),
-            )
-            for att in reversed(finished_atts)
-        ]
-
-        result.append(
-            StudentAssignmentOut(
-                assignment_id=a.id,
-                quiz_id=quiz.id,
-                quiz_title=quiz.title,
-                quiz_description=quiz.description,
-                duration_minutes=quiz.duration_minutes,
-                passing_percentage=quiz.passing_percentage,
-                max_violations=quiz.max_violations,
-                show_answer=bool(quiz.show_answer),
-                question_count=pool_count,
-                questions_to_ask=quiz.questions_to_ask,
-                effective_question_count=effective_count,
-                max_attempts=max_attempts,
-                attempts_used=attempts_used,
-                can_start_new_attempt=can_start_new,
-                has_in_progress_attempt=in_progress_att is not None,
-                total_marks=round(sum(float(q.marks) for q in questions), 2),
-                status=a.status,
-                due_at=due_at,
-                assigned_at=_ensure_utc(a.assigned_at),
-                attempt_id=latest_att.id if latest_att else None,
-                attempt_number=latest_att.attempt_number if latest_att else None,
-                attempt_status=latest_att.status if latest_att else None,
-                score=latest_att.score if latest_att else None,
-                max_score=latest_att.max_score if latest_att else None,
-                percentage=latest_att.percentage if latest_att else None,
-                passed=latest_att.passed if latest_att else None,
-                violation_count=latest_att.violation_count if latest_att else 0,
-                submitted_at=_ensure_utc(latest_att.submitted_at) if latest_att else None,
-                attempt_history=history,
-            )
-        )
-    return result
+        .first()
+    )
+    if not assignment:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Allotted quiz not found.")
+    return _serialize_assignment_out(assignment, db)
 
 
 @router.get("/results", response_model=StudentAllResultsResponse)
@@ -545,6 +571,7 @@ def start_or_resume_attempt(
         passing_percentage=quiz.passing_percentage,
         max_violations=quiz.max_violations,
         show_answer=bool(quiz.show_answer),
+        is_course_quiz=bool(getattr(quiz, "is_course_quiz", False)),
         violation_count=attempt.violation_count,
         status=attempt.status,
         started_at=started_at,
