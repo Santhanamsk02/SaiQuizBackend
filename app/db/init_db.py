@@ -34,6 +34,18 @@ def _ensure_missing_columns() -> None:
             ("paused_seconds", "INTEGER NOT NULL DEFAULT 0"),
             ("timer_paused_at", "DATETIME" if is_sqlite else "TIMESTAMPTZ"),
         ],
+        "courses": [
+            ("thumbnail_url", "TEXT"),
+            ("learning_objectives", "TEXT NOT NULL DEFAULT '[]'" if is_sqlite else "JSONB NOT NULL DEFAULT '[]'::jsonb"),
+            ("prerequisites", "TEXT NOT NULL DEFAULT '[]'" if is_sqlite else "JSONB NOT NULL DEFAULT '[]'::jsonb"),
+            ("tags", "TEXT NOT NULL DEFAULT '[]'" if is_sqlite else "JSONB NOT NULL DEFAULT '[]'::jsonb"),
+        ],
+        "course_topics": [
+            ("is_published", "BOOLEAN NOT NULL DEFAULT 1" if is_sqlite else "BOOLEAN NOT NULL DEFAULT TRUE"),
+        ],
+        "course_subtopics": [
+            ("is_published", "BOOLEAN NOT NULL DEFAULT 1" if is_sqlite else "BOOLEAN NOT NULL DEFAULT TRUE"),
+        ],
     }
 
     with engine.begin() as conn:
@@ -43,7 +55,10 @@ def _ensure_missing_columns() -> None:
             current_cols = {c["name"] for c in inspector.get_columns(table_name)}
             for col_name, col_def in cols:
                 if col_name not in current_cols:
-                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
+                    if is_sqlite:
+                        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
+                    else:
+                        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
 
 
 def init_db() -> None:

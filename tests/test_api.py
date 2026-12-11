@@ -2644,3 +2644,537 @@ def test_predefined_sql_databases_endpoints_and_quiz_workflow(client: TestClient
     coding_only = client.get("/api/student/practice/questions?question_type=coding", headers=st_headers)
     assert coding_only.status_code == 200
     assert all(q["question_type"] == "coding" for q in coding_only.json()["questions"])
+
+
+def test_student_leaderboard_and_peer_profile(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # 1. Create two coding & SQL practice questions
+    code_q = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Java DSA",
+            "topic": "Arrays",
+            "question_type": "coding",
+            "prompt": "Return sum of two numbers.",
+            "marks": 10,
+            "payload": {
+                "title": "Leaderboard Sum",
+                "difficulty": "Easy",
+                "description": "Return a + b.",
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "addNums",
+                    "returnType": "int",
+                    "params": [{"name": "a", "type": "int"}, {"name": "b", "type": "int"}],
+                },
+                "solution": "class Solution { public int addNums(int a, int b) { return a + b; } }",
+                "input_testcases": [{"label": "Sample", "input": {"a": 1, "b": 2}, "is_sample": True}],
+            },
+        },
+    )
+    assert code_q.status_code == 201, code_q.text
+    code_q_id = code_q.json()["id"]
+
+    sql_q = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "SQL",
+            "topic": "SELECT",
+            "question_type": "sql",
+            "prompt": "List departments.",
+            "marks": 10,
+            "payload": {
+                "title": "Leaderboard Depts",
+                "difficulty": "Medium",
+                "description": "List all departments ordered by dept_id.",
+                "database_key": "student_management",
+                "solution": "SELECT dept_id, dept_name FROM departments ORDER BY dept_id;",
+            },
+        },
+    )
+    assert sql_q.status_code == 201, sql_q.text
+    sql_q_id = sql_q.json()["id"]
+
+    # 2. Create two students
+    s1 = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Alpha Coder", "email": "alpha@example.com", "phone": "+91 9000000001"},
+    ).json()
+    s2 = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "Beta Coder", "email": "beta@example.com", "phone": "+91 9000000002"},
+    ).json()
+    s1_id, s1_pw = s1["student"]["id"], s1["initial_password"]
+    s2_id, s2_pw = s2["student"]["id"], s2["initial_password"]
+
+    s1_headers = {"Authorization": f"Bearer {_login(client, 'alpha@example.com', s1_pw, 'student')['access_token']}"}
+    s2_headers = {"Authorization": f"Bearer {_login(client, 'beta@example.com', s2_pw, 'student')['access_token']}"}
+
+    # 3. Student 1 solves both Java & SQL problems; Student 2 solves 1
+    assert client.post(
+        f"/api/student/practice/questions/{code_q_id}/submit",
+        headers=s1_headers,
+        json={"code": "class Solution {}", "passed_count": 1, "total_count": 1, "overall_status": "Accepted", "elapsed_seconds": 30},
+    ).status_code == 200
+    assert client.post(
+        f"/api/student/practice/questions/{sql_q_id}/submit",
+        headers=s1_headers,
+        json={"code": "SELECT dept_id, dept_name FROM departments ORDER BY dept_id;", "passed_count": 1, "total_count": 1, "overall_status": "Accepted", "elapsed_seconds": 45},
+    ).status_code == 200
+    assert client.post(
+        f"/api/student/practice/questions/{code_q_id}/submit",
+        headers=s2_headers,
+        json={"code": "class Solution {}", "passed_count": 1, "total_count": 1, "overall_status": "Accepted", "elapsed_seconds": 50},
+    ).status_code == 200
+
+    # 4. Student 2 inspects the leaderboard
+    lb_res = client.get("/api/student/leaderboard", headers=s2_headers)
+    assert lb_res.status_code == 200, lb_res.text
+    lb = lb_res.json()
+    assert lb["current_student_id"] == s2_id
+    assert lb["my_rank"] == 2
+    assert lb["total_students"] >= 2
+    by_id = {e["student_id"]: e for e in lb["entries"]}
+    assert by_id[s1_id]["rank"] == 1
+    assert by_id[s1_id]["total_solved"] == 2
+    assert by_id[s1_id]["coding_solved"] == 1
+    assert by_id[s1_id]["sql_solved"] == 1
+    assert by_id[s1_id]["max_streak"] >= 1
+    assert by_id[s1_id]["is_current_user"] is False
+    assert by_id[s2_id]["is_current_user"] is True
+    assert by_id[s2_id]["total_solved"] == 1
+
+    # Search filter check
+    filtered = client.get("/api/student/leaderboard?search=Alpha", headers=s2_headers).json()
+    assert [e["student_id"] for e in filtered["entries"]] == [s1_id]
+
+    # 5. Student 2 views Student 1's peer profile (private email/phone must remain hidden)
+    peer_res = client.get(f"/api/student/leaderboard/{s1_id}/profile", headers=s2_headers)
+    assert peer_res.status_code == 200, peer_res.text
+    peer = peer_res.json()
+    assert peer["student"]["id"] == s1_id
+    assert peer["student"]["name"] == "Alpha Coder"
+    assert peer["student"]["email"] is None
+    assert peer["student"]["phone"] is None
+    assert peer["rank"] == 1
+    assert peer["coding_summary"]["solved"] == 2
+    assert peer["heatmap_stats"]["max_streak"] >= 1
+
+    # Own profile still retains email/phone
+    own = client.get("/api/student/profile", headers=s1_headers).json()
+    assert own["student"]["email"] == "alpha@example.com"
+    assert own["student"]["phone"] == "+91 9000000001"
+
+
+def test_lms_courses_blocks_question_bank_and_student_completion(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # 1. Seed a Question Bank Coding question & MCQ for course attachment
+    bank_coding = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Java DSA",
+            "topic": "Arrays",
+            "question_type": "coding",
+            "prompt": "Find max element.",
+            "marks": 10,
+            "payload": {
+                "title": "Max Array Value",
+                "difficulty": "Easy",
+                "description": "Return max element in array.",
+                "method_definition": {
+                    "className": "Solution",
+                    "methodName": "findMax",
+                    "returnType": "int",
+                    "params": [{"name": "nums", "type": "int[]"}],
+                },
+                "solution": "class Solution { public int findMax(int[] nums) { return nums[0]; } }",
+                "input_testcases": [{"label": "Sample", "input": {"nums": [1, 5, 2]}, "is_sample": True}],
+            },
+        },
+    ).json()
+
+    bank_mcq = client.post(
+        "/api/admin/question-bank",
+        headers=admin_headers,
+        json={
+            "subject": "Java DSA",
+            "topic": "Complexity",
+            "question_type": "mcq",
+            "prompt": "Time complexity of binary search?",
+            "marks": 2,
+            "payload": {
+                "options": ["O(1)", "O(log n)", "O(n)", "O(n^2)"],
+                "correct_option_index": 1,
+                "explanation": "Search space halves on every step.",
+            },
+        },
+    ).json()
+
+    # 2. Create published course (with full metadata) + draft course
+    c_res = client.post(
+        "/api/admin/courses",
+        headers=admin_headers,
+        json={
+            "title": "Algorithms Mastery",
+            "subtitle": "Block-based interactive algorithms track",
+            "description": "Deep dive into searching, recursion, and asymptotics.",
+            "thumbnail_url": "https://example.com/algo-thumb.png",
+            "category": "DSA",
+            "difficulty": "Intermediate",
+            "learning_objectives": ["Master Binary Search", "Analyze Big-O bounds"],
+            "prerequisites": ["Basic Java syntax"],
+            "tags": ["algorithms", "dsa"],
+            "estimated_hours": 6.0,
+            "is_published": True,
+        },
+    )
+    assert c_res.status_code == 201, c_res.text
+    c_body = c_res.json()
+    course_id = c_body["id"]
+    assert c_body["thumbnail_url"] == "https://example.com/algo-thumb.png"
+    assert c_body["learning_objectives"] == ["Master Binary Search", "Analyze Big-O bounds"]
+    assert c_body["prerequisites"] == ["Basic Java syntax"]
+    assert c_body["tags"] == ["algorithms", "dsa"]
+
+    draft_res = client.post(
+        "/api/admin/courses",
+        headers=admin_headers,
+        json={"title": "Hidden Draft Course", "is_published": False},
+    )
+    assert draft_res.status_code == 201
+    draft_id = draft_res.json()["id"]
+
+    # 3. Create Topic with multiple rich blocks & both Bank + Manual attached questions
+    topic_res = client.post(
+        f"/api/admin/courses/{course_id}/topics",
+        headers=admin_headers,
+        json={
+            "title": "Searching & Big-O",
+            "description": "Introduction to search algorithms.",
+            "content_blocks": [
+                {"id": "b1", "type": "heading", "data": {"level": "h1", "text": "Binary Search"}},
+                {"id": "b2", "type": "definition", "data": {"term": "Binary Search", "definition": "Divide and conquer on sorted data."}},
+                {"id": "b3", "type": "formula", "data": {"title": "Complexity", "expression": "T(n) = O(log n)"}},
+                {"id": "b4", "type": "code", "data": {"language": "java", "code": "int mid = low + (high - low) / 2;"}},
+                {"id": "b5", "type": "table", "data": {"headers": ["Op", "Time"], "rows": [["Search", "O(log n)"]]}},
+                {"id": "b6", "type": "diagram", "data": {"diagram_type": "flowchart", "direction": "LR", "nodes": [{"id": "n1", "label": "Start"}], "edges": []}},
+                {"id": "b7", "type": "quiz", "data": {"quiz_type": "multiple_select", "question": "Select sorted prerequisites:", "options": ["Sorted", "Random"], "correct_option_indices": [0]}},
+            ],
+            "attached_questions": [
+                {
+                    "id": "aq_1",
+                    "source": "question_bank",
+                    "bank_item_id": bank_mcq["id"],
+                    "question_type": "mcq",
+                    "prompt": bank_mcq["prompt"],
+                    "marks": 2,
+                },
+                {
+                    "id": "mq_1",
+                    "source": "manual",
+                    "question_type": "true_false",
+                    "prompt": "Binary search requires sorted input.",
+                    "marks": 1,
+                    "payload": {"correct_answer": True, "explanation": "Sorting preserves monotonic order."},
+                },
+            ],
+        },
+    )
+    assert topic_res.status_code == 201, topic_res.text
+    topic_id = topic_res.json()["id"]
+
+    # 4. Create Subtopic with remaining block types + linked Coding Question Bank question
+    sub_res = client.post(
+        f"/api/admin/courses/topics/{topic_id}/subtopics",
+        headers=admin_headers,
+        json={
+            "title": "Practice Lab & Patterns",
+            "content_blocks": [
+                {"id": "s1", "type": "paragraph", "data": {"text": "**Important**: watch overflow!"}},
+                {"id": "s2", "type": "image", "data": {"src": "https://example.com/tree.png", "caption": "Tree", "alt": "Tree"}},
+                {"id": "s3", "type": "accordion", "data": {"items": [{"question": "Why mid formula?", "answer": "Avoids integer overflow."}]}},
+                {"id": "s4", "type": "example", "data": {"input": "[1,3,5], 3", "output": "1", "explanation": "Found at index 1"}},
+                {"id": "s5", "type": "interview_qa", "data": {"question": "Upper bound vs lower bound?", "answer": "Strict vs inclusive.", "difficulty": "Medium"}},
+                {"id": "s6", "type": "callout", "data": {"variant": "tip", "title": "Tip", "text": "Use unsigned right shift or low + (high-low)/2."}},
+                {"id": "s7", "type": "video", "data": {"url": "https://youtu.be/dQw4w9WgXcQ", "title": "Walkthrough", "description": "Visual trace"}},
+                {"id": "s8", "type": "practice_task", "data": {"title": "Find Peak", "difficulty": "Medium", "problem": "Find peak element.", "constraints": ["n >= 1"], "test_cases": [{"input": "[1,2,1]", "output": "1"}]}},
+                {"id": "s9", "type": "references", "data": {"title": "Further Reading", "items": [{"title": "CLRS Ch. 2", "url": "https://mitpress.mit.edu", "source": "Book", "note": "Classic invariants"}]}},
+            ],
+            "attached_questions": [
+                {
+                    "id": "aq_code",
+                    "source": "question_bank",
+                    "bank_item_id": bank_coding["id"],
+                    "question_type": "coding",
+                    "prompt": bank_coding["prompt"],
+                    "marks": 10,
+                }
+            ],
+        },
+    )
+    assert sub_res.status_code == 201, sub_res.text
+    sub_id = sub_res.json()["id"]
+
+    # 5. Student views published catalog (draft hidden), learns, marks units & course completed
+    stu = client.post(
+        "/api/admin/students",
+        headers=admin_headers,
+        json={"name": "LMS Learner", "email": "lms@example.com", "phone": "+91 9123456789"},
+    ).json()
+    stu_headers = {"Authorization": f"Bearer {_login(client, 'lms@example.com', stu['initial_password'], 'student')['access_token']}"}
+
+    stu_catalog = client.get("/api/student/courses", headers=stu_headers)
+    assert stu_catalog.status_code == 200
+    stu_ids = {c["id"] for c in stu_catalog.json()}
+    assert course_id in stu_ids
+    assert draft_id not in stu_ids
+
+    detail = client.get(f"/api/student/courses/{course_id}", headers=stu_headers)
+    assert detail.status_code == 200, detail.text
+    d = detail.json()
+    assert len(d["topics"]) == 1
+    assert len(d["topics"][0]["content_blocks"]) == 7
+    assert len(d["topics"][0]["subtopics"][0]["content_blocks"]) == 9
+    assert d["thumbnail_url"] == "https://example.com/algo-thumb.png"
+    assert d["tags"] == ["algorithms", "dsa"]
+    # Linked coding question from bank should be hydrated with test_cases + method_definition
+    sub_coding_q = d["topics"][0]["subtopics"][0]["attached_questions"][0]
+    assert sub_coding_q["question_type"] == "coding"
+    assert len(sub_coding_q["payload"]["test_cases"]) == 1
+
+    # Complete Topic (1/2 units -> 50%)
+    p1 = client.post(
+        f"/api/student/courses/{course_id}/progress",
+        headers=stu_headers,
+        json={"unit_type": "topic", "unit_id": topic_id, "is_completed": True},
+    )
+    assert p1.status_code == 200
+    assert p1.json()["completed_units"] == 1
+    assert p1.json()["total_units"] == 2
+    assert p1.json()["progress_percentage"] == 50.0
+
+    # Complete Subtopic (2/2 units -> 100%)
+    p2 = client.post(
+        f"/api/student/courses/{course_id}/progress",
+        headers=stu_headers,
+        json={"unit_type": "subtopic", "unit_id": sub_id, "is_completed": True},
+    )
+    assert p2.status_code == 200
+    assert p2.json()["completed_units"] == 2
+    assert p2.json()["progress_percentage"] == 100.0
+
+    # Mark Course explicitly completed
+    comp = client.post(
+        f"/api/student/courses/{course_id}/complete",
+        headers=stu_headers,
+        json={"is_completed": True},
+    )
+    assert comp.status_code == 200
+    assert comp.json()["is_completed"] is True
+    assert comp.json()["completed_at"] is not None
+
+    # 6. Topic Publish/Draft visibility + Drag-and-Drop Reorder API
+    draft_topic = client.post(
+        f"/api/admin/courses/{course_id}/topics",
+        headers=admin_headers,
+        json={"title": "Hidden Topic", "is_published": False},
+    )
+    assert draft_topic.status_code == 201, draft_topic.text
+    draft_topic_id = draft_topic.json()["id"]
+
+    # Student still sees only 1 published topic
+    stu_after_draft = client.get(f"/api/student/courses/{course_id}", headers=stu_headers)
+    assert len(stu_after_draft.json()["topics"]) == 1
+
+    # Add second subtopic under first topic, publish second topic, and reorder both
+    sub2_res = client.post(
+        f"/api/admin/courses/topics/{topic_id}/subtopics",
+        headers=admin_headers,
+        json={"title": "Second Subtopic"},
+    )
+    assert sub2_res.status_code == 201
+    sub2_id = sub2_res.json()["id"]
+
+    pub_topic = client.patch(
+        f"/api/admin/courses/topics/{draft_topic_id}",
+        headers=admin_headers,
+        json={"is_published": True},
+    )
+    assert pub_topic.status_code == 200
+    assert pub_topic.json()["is_published"] is True
+
+    reorder_res = client.put(
+        f"/api/admin/courses/{course_id}/reorder",
+        headers=admin_headers,
+        json={
+            "topic_ids": [draft_topic_id, topic_id],
+            "subtopic_orders": {str(topic_id): [sub2_id, sub_id]},
+        },
+    )
+    assert reorder_res.status_code == 200, reorder_res.text
+    reordered = reorder_res.json()["topics"]
+    assert [t["id"] for t in reordered] == [draft_topic_id, topic_id]
+    assert [s["id"] for s in reordered[1]["subtopics"]] == [sub2_id, sub_id]
+
+
+def test_course_content_blocks_sample_docx_and_upload(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    # 1. Download Sample Content Blocks .docx Template
+    tpl_res = client.get("/api/admin/courses/templates/content-blocks.docx", headers=admin_headers)
+    assert tpl_res.status_code == 200
+    assert tpl_res.content[:2] == b"PK"
+
+    # 2. Upload the downloaded sample .docx directly -> all 14 content block types should parse (no quiz/practice_task)
+    up_res = client.post(
+        "/api/admin/courses/parse-blocks-doc",
+        headers=admin_headers,
+        files={
+            "file": (
+                "quizportal_content_blocks_template.docx",
+                tpl_res.content,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_res.status_code == 200, up_res.text
+    body = up_res.json()
+    assert body["imported_count"] == 14
+    parsed_types = [b["type"] for b in body["blocks"]]
+    assert parsed_types == [
+        "heading",
+        "paragraph",
+        "definition",
+        "callout",
+        "image",
+        "code",
+        "table",
+        "accordion",
+        "example",
+        "interview_qa",
+        "diagram",
+        "formula",
+        "video",
+        "references",
+    ]
+    assert "quiz" not in parsed_types
+    assert "practice_task" not in parsed_types
+
+    # Verify structured parsing details for complex blocks
+    blocks_by_type = {b["type"]: b["data"] for b in body["blocks"]}
+    assert blocks_by_type["code"]["language"] == "java"
+    assert "class Solution" in blocks_by_type["code"]["code"]
+    assert len(blocks_by_type["table"]["headers"]) == 5
+    assert len(blocks_by_type["table"]["rows"]) == 3
+    assert len(blocks_by_type["accordion"]["items"]) == 2
+    assert len(blocks_by_type["diagram"]["nodes"]) == 4
+    assert len(blocks_by_type["diagram"]["edges"]) == 3
+    assert len(blocks_by_type["references"]["items"]) == 2
+
+    # 3. Markdown / txt upload warns & skips quiz/practice_task while importing valid blocks
+    mixed_md = (
+        "===\nBlock Type: heading\nLevel: h2\nText: Trees Overview\n"
+        "===\nBlock Type: quiz\nQuestion: Should be skipped\n"
+        "===\nBlock Type: practice_task\nTitle: Should also skip\n"
+    ).encode("utf-8")
+    md_res = client.post(
+        "/api/admin/courses/parse-blocks-doc",
+        headers=admin_headers,
+        files={"file": ("notes.md", mixed_md, "text/markdown")},
+    )
+    assert md_res.status_code == 200, md_res.text
+    md_body = md_res.json()
+    assert md_body["imported_count"] == 1
+    assert md_body["blocks"][0]["type"] == "heading"
+    assert len(md_body["warnings"]) == 2
+    assert all("Question Bank" in w for w in md_body["warnings"])
+
+
+def test_course_duplicate_topic_subtopic_prevention(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    c_res = client.post(
+        "/api/admin/courses",
+        headers=admin_headers,
+        json={"title": "Dedup Test Course", "is_published": True},
+    )
+    assert c_res.status_code == 201
+    cid = c_res.json()["id"]
+
+    t1 = client.post(
+        f"/api/admin/courses/{cid}/topics",
+        headers=admin_headers,
+        json={"title": "Arrays"},
+    )
+    assert t1.status_code == 201
+    # Immediate duplicate submit within debounce window does NOT create a second row
+    t2 = client.post(
+        f"/api/admin/courses/{cid}/topics",
+        headers=admin_headers,
+        json={"title": "arrays"},
+    )
+    assert t2.status_code == 201
+    assert t2.json()["id"] == t1.json()["id"]
+
+    s1 = client.post(
+        f"/api/admin/courses/topics/{t1.json()['id']}/subtopics",
+        headers=admin_headers,
+        json={"title": "Sliding Window"},
+    )
+    assert s1.status_code == 201
+    s2 = client.post(
+        f"/api/admin/courses/topics/{t1.json()['id']}/subtopics",
+        headers=admin_headers,
+        json={"title": "sliding window"},
+    )
+    assert s2.status_code == 201
+    assert s2.json()["id"] == s1.json()["id"]
+
+    course_detail = client.get(f"/api/admin/courses/{cid}", headers=admin_headers).json()
+    assert len(course_detail["topics"]) == 1
+    assert len(course_detail["topics"][0]["subtopics"]) == 1
+
+
+def test_question_bank_multi_type_and_subject_scoped_topic_pagination(client: TestClient):
+    admin_auth = _login(client, "admin@quizportal.com", "Admin@12345", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_auth['access_token']}"}
+
+    seeds = [
+        {"subject": "Java", "topic": "OOP", "question_type": "mcq", "prompt": "Inheritance?", "marks": 1, "payload": {"options": ["extends", "implements"], "correct_option_index": 0}},
+        {"subject": "Java", "topic": "Strings", "question_type": "true_false", "prompt": "Strings immutable?", "marks": 1, "payload": {"correct_answer": True}},
+        {"subject": "Databases", "topic": "Joins", "question_type": "fillup", "prompt": "Outer join keeps unmatched rows.", "marks": 1, "payload": {"accepted_answers": ["LEFT"]}},
+    ]
+    for item in seeds:
+        r = client.post("/api/admin/question-bank", headers=admin_headers, json=item)
+        assert r.status_code == 201
+
+    # Comma-separated question_type + pagination + subject-scoped topics list
+    res = client.get(
+        "/api/admin/question-bank?question_type=mcq,true_false&subject=Java&page=1&page_size=10",
+        headers=admin_headers,
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["total_count"] == 2
+    assert set(body["topics"]) == {"OOP", "Strings"}
+    assert "Joins" not in body["topics"]
+    assert all(i["question_type"] in {"mcq", "true_false"} for i in body["items"])
+
+    topic_res = client.get(
+        "/api/admin/question-bank?question_type=mcq,true_false&subject=Java&topic=OOP&page=1&page_size=10",
+        headers=admin_headers,
+    )
+    assert topic_res.status_code == 200
+    assert topic_res.json()["total_count"] == 1
+    assert topic_res.json()["items"][0]["topic"] == "OOP"

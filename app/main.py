@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import admin, auth, sql_databases, student
+from app.api.routes import admin, auth, courses, sql_databases, student
 from app.core.config import get_settings
 from app.db.init_db import init_db
 
@@ -42,6 +42,7 @@ def create_app() -> FastAPI:
     app.include_router(admin.router, prefix="/api")
     app.include_router(student.router, prefix="/api")
     app.include_router(sql_databases.router, prefix="/api")
+    app.include_router(courses.router, prefix="/api")
     return app
 
 

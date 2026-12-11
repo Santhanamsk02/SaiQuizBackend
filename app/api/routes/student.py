@@ -46,6 +46,8 @@ from app.schemas.student import (
     StudentAssignmentOut,
     StudentAttemptResultOut,
     StudentAttemptSummaryOut,
+    StudentLeaderboardEntryOut,
+    StudentLeaderboardResponse,
     StudentProfileHeatmapDayOut,
     StudentProfileResponse,
     StudentProfileUpdateRequest,
@@ -1284,11 +1286,168 @@ def submit_coding_practice_attempt(
     return _progress_to_out(bank_item_id, prog)
 
 
-@router.get("/profile", response_model=StudentProfileResponse)
-def get_my_profile(
-    student: User = Depends(require_student),
-    db: Session = Depends(get_db),
-):
+def _compute_activity_heatmap_and_streaks(
+    daily_counts: Dict[str, int],
+) -> tuple[List[StudentProfileHeatmapDayOut], int, int, int, int]:
+    today = datetime.now(timezone.utc).date()
+    start_day = today - timedelta(days=364)
+    heatmap: List[StudentProfileHeatmapDayOut] = []
+    total_submissions_year = 0
+    active_days = 0
+    max_streak = 0
+    running_streak = 0
+
+    for offset in range(365):
+        day = start_day + timedelta(days=offset)
+        iso = day.isoformat()
+        cnt = daily_counts.get(iso, 0)
+        heatmap.append(StudentProfileHeatmapDayOut(date=iso, count=cnt))
+        if cnt > 0:
+            total_submissions_year += cnt
+            active_days += 1
+            running_streak += 1
+            if running_streak > max_streak:
+                max_streak = running_streak
+        else:
+            running_streak = 0
+
+    current_streak = 0
+    for offset in range(364, -1, -1):
+        day = start_day + timedelta(days=offset)
+        if daily_counts.get(day.isoformat(), 0) > 0:
+            current_streak += 1
+        elif offset == 364:
+            # Allow unbroken streak through yesterday if today has no submissions yet
+            continue
+        else:
+            break
+
+    return heatmap, total_submissions_year, active_days, max_streak, current_streak
+
+
+def _compute_leaderboard_entries(
+    db: Session,
+    current_student_id: int,
+    extra_student: Optional[User] = None,
+) -> tuple[List[StudentLeaderboardEntryOut], int]:
+    all_students = (
+        db.query(User)
+        .filter(User.role == "student", User.is_active == True)  # noqa: E712
+        .order_by(User.id.asc())
+        .all()
+    )
+    student_by_id: Dict[int, User] = {u.id: u for u in all_students}
+    if extra_student is not None and extra_student.id not in student_by_id:
+        student_by_id[extra_student.id] = extra_student
+
+    bank_items = (
+        db.query(QuestionBankItem.id, QuestionBankItem.question_type, QuestionBankItem.payload, QuestionBankItem.subject, QuestionBankItem.topic)
+        .filter(QuestionBankItem.question_type.in_(["coding", "sql"]))
+        .all()
+    )
+    item_meta: Dict[int, tuple[str, str]] = {}
+    for bid, qtype, qpayload, _subj, _top in bank_items:
+        p = qpayload if isinstance(qpayload, dict) else {}
+        diff = str(p.get("difficulty") or "Medium").strip().capitalize()
+        if diff not in {"Easy", "Medium", "Hard"}:
+            diff = "Medium"
+        item_meta[bid] = (qtype, diff)
+    total_problems = len(item_meta)
+
+    daily_by_student: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    coding_solved_by_student: Dict[int, int] = defaultdict(int)
+    sql_solved_by_student: Dict[int, int] = defaultdict(int)
+    diff_solved_by_student: Dict[int, Dict[str, int]] = defaultdict(lambda: {"Easy": 0, "Medium": 0, "Hard": 0})
+
+    for prog in db.query(CodingPracticeProgress).all():
+        sid = prog.student_id
+        dt = _ensure_utc(prog.solved_at) or _ensure_utc(prog.updated_at) or _ensure_utc(prog.created_at)
+        if dt is not None:
+            daily_by_student[sid][dt.date().isoformat()] += max(1, prog.attempts_count or 1)
+        if prog.status == "solved" and prog.bank_item_id in item_meta:
+            qtype, diff = item_meta[prog.bank_item_id]
+            if qtype == "sql":
+                sql_solved_by_student[sid] += 1
+            else:
+                coding_solved_by_student[sid] += 1
+            diff_solved_by_student[sid][diff] += 1
+
+    mcq_solved_by_student: Dict[int, int] = defaultdict(int)
+    for oprog in db.query(ObjectivePracticeProgress).all():
+        sid = oprog.student_id
+        dt = _ensure_utc(oprog.solved_at) or _ensure_utc(oprog.updated_at) or _ensure_utc(oprog.created_at)
+        if dt is not None:
+            daily_by_student[sid][dt.date().isoformat()] += max(1, oprog.attempts_count or 1)
+        if oprog.status == "solved":
+            mcq_solved_by_student[sid] += 1
+
+    quiz_pcts_by_student: Dict[int, List[float]] = defaultdict(list)
+    quiz_ids_by_student: Dict[int, Set[int]] = defaultdict(set)
+    for att in (
+        db.query(QuizAttempt)
+        .filter(QuizAttempt.status != "in_progress")
+        .all()
+    ):
+        sid = att.student_id
+        if att.percentage is not None:
+            quiz_pcts_by_student[sid].append(float(att.percentage))
+        quiz_ids_by_student[sid].add(att.quiz_id)
+        dt = _ensure_utc(att.submitted_at) or _ensure_utc(att.started_at)
+        if dt is not None:
+            daily_by_student[sid][dt.date().isoformat()] += 1
+
+    raw_rows = []
+    for sid, stu in student_by_id.items():
+        c_solved = coding_solved_by_student.get(sid, 0)
+        s_solved = sql_solved_by_student.get(sid, 0)
+        total_solved = c_solved + s_solved
+        pcts = quiz_pcts_by_student.get(sid, [])
+        avg_pct = round(sum(pcts) / len(pcts), 2) if pcts else 0.0
+        _, _, active_days, max_streak, current_streak = _compute_activity_heatmap_and_streaks(
+            daily_by_student.get(sid, {})
+        )
+        diffs = diff_solved_by_student.get(sid, {})
+        raw_rows.append(
+            {
+                "student_id": sid,
+                "name": stu.name,
+                "joined_at": _ensure_utc(stu.created_at),
+                "total_solved": total_solved,
+                "coding_solved": c_solved,
+                "sql_solved": s_solved,
+                "mcq_solved": mcq_solved_by_student.get(sid, 0),
+                "total_problems": total_problems,
+                "easy_solved": diffs.get("Easy", 0),
+                "medium_solved": diffs.get("Medium", 0),
+                "hard_solved": diffs.get("Hard", 0),
+                "max_streak": max_streak,
+                "current_streak": current_streak,
+                "active_days": active_days,
+                "quiz_avg_percentage": avg_pct,
+                "quizzes_attended": len(quiz_ids_by_student.get(sid, set())),
+                "is_current_user": sid == current_student_id,
+            }
+        )
+
+    raw_rows.sort(
+        key=lambda r: (r["total_solved"], r["max_streak"], r["quiz_avg_percentage"], -r["student_id"]),
+        reverse=True,
+    )
+
+    entries = [
+        StudentLeaderboardEntryOut(rank=idx, **row)
+        for idx, row in enumerate(raw_rows, start=1)
+    ]
+    return entries, total_problems
+
+
+def _build_student_profile_response(
+    target_student: User,
+    viewer_student_id: int,
+    db: Session,
+    *,
+    include_private_contact: bool = True,
+) -> StudentProfileResponse:
     bank_items = (
         db.query(QuestionBankItem)
         .filter(QuestionBankItem.question_type.in_(["coding", "sql"]))
@@ -1297,7 +1456,7 @@ def get_my_profile(
     )
     progress_rows = (
         db.query(CodingPracticeProgress)
-        .filter(CodingPracticeProgress.student_id == student.id)
+        .filter(CodingPracticeProgress.student_id == target_student.id)
         .all()
     )
     prog_by_item = {row.bank_item_id: row for row in progress_rows}
@@ -1319,7 +1478,6 @@ def get_my_profile(
     topic_acc: Dict[str, Dict] = {}
     recent_solved_rows: List[CodingPracticeQuestionSummaryOut] = []
     recent_attempted_rows: List[CodingPracticeQuestionSummaryOut] = []
-    fastest_solve: Optional[int] = None
 
     for item in bank_items:
         title, t_name, sub_name, diff, rec_mins, tc_count, s_count = _extract_practice_meta(item)
@@ -1332,12 +1490,6 @@ def get_my_profile(
         if st == "solved":
             coding_summary["solved"] += 1
             coding_summary[f"{diff_key}_solved"] += 1
-            if prog and prog.best_elapsed_seconds is not None:
-                fastest_solve = (
-                    prog.best_elapsed_seconds
-                    if fastest_solve is None
-                    else min(fastest_solve, prog.best_elapsed_seconds)
-                )
         elif st == "revisit":
             coding_summary["revisit"] += 1
         elif st == "attempted":
@@ -1410,11 +1562,11 @@ def get_my_profile(
         reverse=True,
     )
 
-    # Quiz history & summary for this student
+    # Quiz history & summary for target student
     completed_attempts = (
         db.query(QuizAttempt)
         .options(selectinload(QuizAttempt.quiz))
-        .filter(QuizAttempt.student_id == student.id, QuizAttempt.status != "in_progress")
+        .filter(QuizAttempt.student_id == target_student.id, QuizAttempt.status != "in_progress")
         .order_by(QuizAttempt.submitted_at.desc())
         .all()
     )
@@ -1463,59 +1615,29 @@ def get_my_profile(
             )
         )
 
-    # Leaderboard rank across all active students
-    all_students = db.query(User.id).filter(User.role == "student", User.is_active == True).all()  # noqa: E712
-    student_ids = [row[0] for row in all_students]
-    if student.id not in student_ids:
-        student_ids.append(student.id)
-
-    solved_counts_by_student: Dict[int, int] = defaultdict(int)
-    for sid, cnt in (
-        db.query(CodingPracticeProgress.student_id, CodingPracticeProgress.id)
-        .filter(CodingPracticeProgress.status == "solved")
-        .all()
-    ):
-        solved_counts_by_student[sid] += 1
-
-    quiz_pcts_by_student: Dict[int, List[float]] = defaultdict(list)
-    for sid, pct in (
-        db.query(QuizAttempt.student_id, QuizAttempt.percentage)
-        .filter(QuizAttempt.status != "in_progress")
-        .all()
-    ):
-        if pct is not None:
-            quiz_pcts_by_student[sid].append(float(pct))
-
-    ranked = sorted(
-        student_ids,
-        key=lambda sid: (
-            solved_counts_by_student.get(sid, 0),
-            round(
-                sum(quiz_pcts_by_student.get(sid, [])) / len(quiz_pcts_by_student[sid]),
-                2,
-            )
-            if quiz_pcts_by_student.get(sid)
-            else 0.0,
-            -sid,
-        ),
-        reverse=True,
+    leaderboard_entries, _ = _compute_leaderboard_entries(
+        db,
+        current_student_id=viewer_student_id,
+        extra_student=target_student,
     )
-    my_rank = ranked.index(student.id) + 1 if student.id in ranked else 1
+    target_rank = next(
+        (e.rank for e in leaderboard_entries if e.student_id == target_student.id),
+        1,
+    )
 
-    # 365-Day Activity Heatmap from actual coding practice & quiz attempt timestamps
+    # 365-Day Activity Heatmap from actual coding practice, MCQ practice & quiz timestamps
     daily_counts: Dict[str, int] = defaultdict(int)
     for prog in progress_rows:
         dt = _ensure_utc(prog.solved_at) or _ensure_utc(prog.updated_at) or _ensure_utc(prog.created_at)
         if dt is not None:
-            day_key = dt.date().isoformat()
-            daily_counts[day_key] += max(1, prog.attempts_count or 1)
+            daily_counts[dt.date().isoformat()] += max(1, prog.attempts_count or 1)
     for att in completed_attempts:
         dt = _ensure_utc(att.submitted_at) or _ensure_utc(att.started_at)
         if dt is not None:
             daily_counts[dt.date().isoformat()] += 1
     obj_progress_rows = (
         db.query(ObjectivePracticeProgress)
-        .filter(ObjectivePracticeProgress.student_id == student.id)
+        .filter(ObjectivePracticeProgress.student_id == target_student.id)
         .all()
     )
     for oprog in obj_progress_rows:
@@ -1523,38 +1645,9 @@ def get_my_profile(
         if dt is not None:
             daily_counts[dt.date().isoformat()] += max(1, oprog.attempts_count or 1)
 
-    today = datetime.now(timezone.utc).date()
-    start_day = today - timedelta(days=364)
-    heatmap: List[StudentProfileHeatmapDayOut] = []
-    total_submissions_year = 0
-    active_days = 0
-    max_streak = 0
-    running_streak = 0
-
-    for offset in range(365):
-        day = start_day + timedelta(days=offset)
-        iso = day.isoformat()
-        cnt = daily_counts.get(iso, 0)
-        heatmap.append(StudentProfileHeatmapDayOut(date=iso, count=cnt))
-        if cnt > 0:
-            total_submissions_year += cnt
-            active_days += 1
-            running_streak += 1
-            if running_streak > max_streak:
-                max_streak = running_streak
-        else:
-            running_streak = 0
-
-    current_streak = 0
-    for offset in range(364, -1, -1):
-        day = start_day + timedelta(days=offset)
-        if daily_counts.get(day.isoformat(), 0) > 0:
-            current_streak += 1
-        elif offset == 364:
-            # Allow unbroken streak through yesterday if today has no submissions yet
-            continue
-        else:
-            break
+    heatmap, total_submissions_year, active_days, max_streak, current_streak = (
+        _compute_activity_heatmap_and_streaks(daily_counts)
+    )
 
     topic_breakdown = [
         CodingPracticeTopicStatsOut(**data)
@@ -1563,14 +1656,15 @@ def get_my_profile(
 
     return StudentProfileResponse(
         student={
-            "id": student.id,
-            "name": student.name,
-            "email": student.email,
-            "phone": student.phone,
-            "created_at": _ensure_utc(student.created_at),
+            "id": target_student.id,
+            "name": target_student.name,
+            "email": target_student.email if include_private_contact else None,
+            "phone": target_student.phone if include_private_contact else None,
+            "created_at": _ensure_utc(target_student.created_at),
+            "is_current_user": target_student.id == viewer_student_id,
         },
-        rank=my_rank,
-        total_students=len(student_ids),
+        rank=target_rank,
+        total_students=len(leaderboard_entries),
         coding_summary=coding_summary,
         quiz_summary={
             "total_quizzes_attended": unique_quizzes,
@@ -1590,6 +1684,92 @@ def get_my_profile(
         recent_solved=recent_solved_rows[:15],
         recent_attempted=recent_attempted_rows[:15],
         recent_quizzes=recent_quizzes_out,
+    )
+
+
+@router.get("/leaderboard", response_model=StudentLeaderboardResponse)
+def get_student_leaderboard(
+    search: Optional[str] = Query(default=None),
+    sort_by: str = Query(default="rank"),
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    entries, total_problems = _compute_leaderboard_entries(
+        db,
+        current_student_id=student.id,
+        extra_student=student,
+    )
+    my_rank = next((e.rank for e in entries if e.student_id == student.id), 1)
+
+    filtered = entries
+    if search and search.strip():
+        q = search.strip().lower()
+        filtered = [e for e in filtered if q in (e.name or "").lower()]
+
+    if sort_by == "solved":
+        filtered = sorted(
+            filtered,
+            key=lambda e: (-e.total_solved, -e.max_streak, e.rank),
+        )
+    elif sort_by == "max_streak":
+        filtered = sorted(
+            filtered,
+            key=lambda e: (-e.max_streak, -e.total_solved, e.rank),
+        )
+    elif sort_by == "quiz_avg":
+        filtered = sorted(
+            filtered,
+            key=lambda e: (-e.quiz_avg_percentage, -e.total_solved, e.rank),
+        )
+
+    return StudentLeaderboardResponse(
+        current_student_id=student.id,
+        my_rank=my_rank,
+        total_students=len(entries),
+        total_problems=total_problems,
+        entries=filtered,
+    )
+
+
+@router.get("/leaderboard/{target_student_id}/profile", response_model=StudentProfileResponse)
+def get_peer_student_profile(
+    target_student_id: int,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    target_student = (
+        db.query(User)
+        .filter(
+            User.id == target_student_id,
+            User.role == "student",
+            User.is_active == True,  # noqa: E712
+        )
+        .first()
+    )
+    if not target_student:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Student profile not found.",
+        )
+
+    return _build_student_profile_response(
+        target_student,
+        viewer_student_id=student.id,
+        db=db,
+        include_private_contact=(target_student.id == student.id),
+    )
+
+
+@router.get("/profile", response_model=StudentProfileResponse)
+def get_my_profile(
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    return _build_student_profile_response(
+        student,
+        viewer_student_id=student.id,
+        db=db,
+        include_private_contact=True,
     )
 
 

@@ -296,6 +296,35 @@ class StudentProfileResponse(BaseModel):
     recent_quizzes: List[StudentAllResultsAttemptOut]
 
 
+class StudentLeaderboardEntryOut(BaseModel):
+    rank: int
+    student_id: int
+    name: str
+    joined_at: Optional[datetime] = None
+    total_solved: int = 0
+    coding_solved: int = 0
+    sql_solved: int = 0
+    mcq_solved: int = 0
+    total_problems: int = 0
+    easy_solved: int = 0
+    medium_solved: int = 0
+    hard_solved: int = 0
+    max_streak: int = 0
+    current_streak: int = 0
+    active_days: int = 0
+    quiz_avg_percentage: float = 0.0
+    quizzes_attended: int = 0
+    is_current_user: bool = False
+
+
+class StudentLeaderboardResponse(BaseModel):
+    current_student_id: int
+    my_rank: int
+    total_students: int
+    total_problems: int
+    entries: List[StudentLeaderboardEntryOut]
+
+
 class McqPracticeCheckRequest(BaseModel):
     answer: Any = None
 

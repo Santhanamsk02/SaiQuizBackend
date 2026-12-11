@@ -241,3 +241,106 @@ class ObjectivePracticeProgress(Base):
 
     student = relationship("User")
     bank_item = relationship("QuestionBankItem")
+
+
+class Course(Base):
+    __tablename__ = "courses"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(200), nullable=False)
+    subtitle = Column(String(300), nullable=True)
+    description = Column(Text, nullable=True)
+    thumbnail_url = Column(Text, nullable=True)
+    category = Column(String(120), nullable=False, default="General", index=True)
+    difficulty = Column(String(30), nullable=False, default="Beginner")
+    learning_objectives = Column(JSON, nullable=False, default=list)
+    prerequisites = Column(JSON, nullable=False, default=list)
+    tags = Column(JSON, nullable=False, default=list)
+    estimated_hours = Column(Float, nullable=False, default=2.0)
+    is_published = Column(Boolean, nullable=False, default=True, index=True)
+    created_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    created_by = relationship("User", foreign_keys=[created_by_id])
+    topics = relationship(
+        "CourseTopic",
+        back_populates="course",
+        order_by="CourseTopic.order_index",
+        cascade="all, delete-orphan",
+    )
+
+
+class CourseTopic(Base):
+    __tablename__ = "course_topics"
+
+    id = Column(Integer, primary_key=True, index=True)
+    course_id = Column(Integer, ForeignKey("courses.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(200), nullable=False)
+    description = Column(Text, nullable=True)
+    order_index = Column(Integer, nullable=False, default=0)
+    is_published = Column(Boolean, nullable=False, default=True, index=True)
+    content_blocks = Column(JSON, nullable=False, default=list)
+    attached_questions = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    course = relationship("Course", back_populates="topics")
+    subtopics = relationship(
+        "CourseSubtopic",
+        back_populates="topic",
+        order_by="CourseSubtopic.order_index",
+        cascade="all, delete-orphan",
+    )
+
+
+class CourseSubtopic(Base):
+    __tablename__ = "course_subtopics"
+
+    id = Column(Integer, primary_key=True, index=True)
+    topic_id = Column(Integer, ForeignKey("course_topics.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(200), nullable=False)
+    description = Column(Text, nullable=True)
+    order_index = Column(Integer, nullable=False, default=0)
+    is_published = Column(Boolean, nullable=False, default=True, index=True)
+    content_blocks = Column(JSON, nullable=False, default=list)
+    attached_questions = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    topic = relationship("CourseTopic", back_populates="subtopics")
+
+
+class CourseUnitProgress(Base):
+    __tablename__ = "course_unit_progress"
+    __table_args__ = (
+        UniqueConstraint("student_id", "unit_type", "unit_id", name="uq_student_course_unit_progress"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    course_id = Column(Integer, ForeignKey("courses.id", ondelete="CASCADE"), nullable=False, index=True)
+    unit_type = Column(String(20), nullable=False)  # "topic" | "subtopic"
+    unit_id = Column(Integer, nullable=False)
+    is_completed = Column(Boolean, nullable=False, default=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+    course = relationship("Course")
+
+
+class CourseCompletion(Base):
+    __tablename__ = "course_completions"
+    __table_args__ = (
+        UniqueConstraint("student_id", "course_id", name="uq_student_course_completion"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    course_id = Column(Integer, ForeignKey("courses.id", ondelete="CASCADE"), nullable=False, index=True)
+    is_completed = Column(Boolean, nullable=False, default=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+    student = relationship("User")
+    course = relationship("Course")

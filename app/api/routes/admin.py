@@ -368,17 +368,41 @@ def list_question_bank(
     _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    all_meta = db.query(QuestionBankItem.subject, QuestionBankItem.topic).distinct().all()
-    subjects_list = sorted({row[0] for row in all_meta if row[0]})
-    topics_list = sorted({row[1] for row in all_meta if row[1]})
+    all_meta = (
+        db.query(
+            QuestionBankItem.subject,
+            QuestionBankItem.topic,
+            QuestionBankItem.question_type,
+        )
+        .distinct()
+        .all()
+    )
+    type_list = (
+        [t.strip() for t in question_type.split(",") if t.strip()]
+        if question_type and question_type.strip()
+        else []
+    )
+    meta_by_type = [row for row in all_meta if not type_list or row[2] in type_list]
+    subjects_list = sorted({row[0] for row in meta_by_type if row[0]})
+    subj_lower = subject.strip().lower() if subject and subject.strip() else None
+    topics_list = sorted(
+        {
+            row[1]
+            for row in meta_by_type
+            if row[1] and (subj_lower is None or (row[0] or "").strip().lower() == subj_lower)
+        }
+    )
 
     query = db.query(QuestionBankItem)
-    if subject and subject.strip():
-        query = query.filter(func.lower(QuestionBankItem.subject) == subject.strip().lower())
+    if subj_lower:
+        query = query.filter(func.lower(QuestionBankItem.subject) == subj_lower)
     if topic and topic.strip():
         query = query.filter(func.lower(QuestionBankItem.topic) == topic.strip().lower())
-    if question_type and question_type.strip():
-        query = query.filter(QuestionBankItem.question_type == question_type.strip())
+    if type_list:
+        if len(type_list) == 1:
+            query = query.filter(QuestionBankItem.question_type == type_list[0])
+        else:
+            query = query.filter(QuestionBankItem.question_type.in_(type_list))
     if is_practice is not None:
         query = query.filter(QuestionBankItem.is_practice == is_practice)
     if search and search.strip():
