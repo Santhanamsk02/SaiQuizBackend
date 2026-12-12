@@ -308,17 +308,15 @@ def _sync_match_state(db: Session, match: FriendlyMatch, now: Optional[datetime]
 
     unfinished = [p for p in joined_parts if p.all_solved_at is None]
 
-    # Match ends when:
-    # 1) all joined players finished all questions, OR
-    # 2) all podium slots (N - 1) are claimed leaving the final player as Lost, OR
-    # 3) duration timer expired, OR
-    # 4) <= 1 active joined player remains while others left after start
+    # Match stays open while any joined player is still solving.
+    # It completes only when:
+    # 1) EVERY active joined player finishes solving all questions, OR
+    # 2) duration timer expires, OR
+    # 3) no active joined players remain (everyone left/forfeited)
     should_complete = (
         (len(joined_parts) > 0 and len(unfinished) == 0)
-        or (len(finishers) >= win_slots and len(joined_parts) >= 2)
         or timed_out
         or (len(joined_parts) == 0)
-        or (len(joined_parts) == 1 and any(p.invite_status == "left" for p in match.participants) and total_q > 0)
     )
 
     if should_complete:
@@ -1533,7 +1531,7 @@ def submit_friendly_match_question(
     db.commit()
 
     refreshed = _get_match_for_player(db, match.id)
-    _sync_match_state(db, refreshed, now=now)
+    became_completed = _sync_match_state(db, refreshed, now=now)
 
     # Clear active code-typing pulse and broadcast solve announcement to everyone in match room
     _match_hub.clear_all_typing_for_user(match.id, student.id)
@@ -1544,6 +1542,14 @@ def submit_friendly_match_question(
             {
                 "type": "problem_solved",
                 "message": _serialize_message(cm),
+            },
+        )
+    if became_completed or refreshed.status == "completed":
+        _match_hub.broadcast_from_sync(
+            match.id,
+            {
+                "type": "match_completed",
+                "match_id": refreshed.id,
             },
         )
     _match_hub.broadcast_from_sync(
