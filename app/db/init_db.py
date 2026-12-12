@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.security import hash_password
 from app.db.session import Base, SessionLocal, engine
-from app.models.entities import User
+from app.models.entities import FriendlyMatch, FriendlyMatchMessage, FriendlyMatchParticipant, Roadmap, User  # noqa: F401
 
 
 def _ensure_missing_columns() -> None:
@@ -14,6 +14,9 @@ def _ensure_missing_columns() -> None:
     is_sqlite = engine.dialect.name == "sqlite"
 
     migrations = {
+        "users": [
+            ("last_seen_at", "DATETIME" if is_sqlite else "TIMESTAMPTZ"),
+        ],
         "quizzes": [
             ("questions_to_ask", "INTEGER"),
             ("max_attempts", "INTEGER NOT NULL DEFAULT 1"),

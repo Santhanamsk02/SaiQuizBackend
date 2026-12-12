@@ -1682,6 +1682,10 @@ def _build_student_profile_response(
         for data in sorted(topic_acc.values(), key=lambda x: (-x["solved"], x["topic"].lower()))
     ]
 
+    from app.api.routes.friendly_match import build_friendly_match_profile_payload
+
+    friendly_stats = build_friendly_match_profile_payload(db, target_student.id)
+
     return StudentProfileResponse(
         student={
             "id": target_student.id,
@@ -1712,6 +1716,7 @@ def _build_student_profile_response(
         recent_solved=recent_solved_rows[:15],
         recent_attempted=recent_attempted_rows[:15],
         recent_quizzes=recent_quizzes_out,
+        friendly_match_stats=friendly_stats,
     )
 
 

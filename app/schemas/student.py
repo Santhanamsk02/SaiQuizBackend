@@ -296,6 +296,7 @@ class StudentProfileResponse(BaseModel):
     recent_solved: List[CodingPracticeQuestionSummaryOut]
     recent_attempted: List[CodingPracticeQuestionSummaryOut]
     recent_quizzes: List[StudentAllResultsAttemptOut]
+    friendly_match_stats: Dict[str, Any] = Field(default_factory=dict)
 
 
 class StudentLeaderboardEntryOut(BaseModel):

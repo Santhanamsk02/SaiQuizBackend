@@ -30,6 +30,7 @@ class User(Base):
     role = Column(String(20), nullable=False, index=True)  # "admin" | "student"
     password_hash = Column(String(255), nullable=False)
     is_active = Column(Boolean, nullable=False, default=True)
+    last_seen_at = Column(DateTime(timezone=True), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
     created_quizzes = relationship("Quiz", back_populates="created_by", foreign_keys="Quiz.created_by_id")
@@ -349,3 +350,92 @@ class CourseCompletion(Base):
 
     student = relationship("User")
     course = relationship("Course")
+
+
+class Roadmap(Base):
+    __tablename__ = "roadmaps"
+
+    id = Column(Integer, primary_key=True, index=True)
+    track = Column(String(30), nullable=False, unique=True, index=True)  # "coding" | "sql"
+    title = Column(String(200), nullable=False)
+    description = Column(Text, nullable=True)
+    is_published = Column(Boolean, nullable=False, default=True, index=True)
+    nodes = Column(JSON, nullable=False, default=list)
+    edges = Column(JSON, nullable=False, default=list)
+    updated_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    updated_by = relationship("User")
+
+
+class FriendlyMatch(Base):
+    __tablename__ = "friendly_matches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    match_code = Column(String(16), nullable=False, unique=True, index=True)
+    title = Column(String(160), nullable=False, default="Friendly Arena Match")
+    creator_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    question_mode = Column(String(16), nullable=False, default="coding")  # "coding" | "sql" | "both"
+    difficulties = Column(JSON, nullable=False, default=list)  # ["Easy", "Medium", "Hard"]
+    coding_topics = Column(JSON, nullable=False, default=list)
+    sql_topics = Column(JSON, nullable=False, default=list)
+    coding_count = Column(Integer, nullable=False, default=0)
+    sql_count = Column(Integer, nullable=False, default=0)
+    duration_minutes = Column(Integer, nullable=False, default=20)
+    max_players = Column(Integer, nullable=False, default=4)
+    question_ids = Column(JSON, nullable=False, default=list)  # Ordered list[int]
+    status = Column(String(24), nullable=False, default="waiting", index=True)  # "waiting" | "in_progress" | "completed" | "cancelled"
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    ended_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    creator = relationship("User", foreign_keys=[creator_id])
+    participants = relationship(
+        "FriendlyMatchParticipant",
+        back_populates="match",
+        order_by="FriendlyMatchParticipant.id",
+        cascade="all, delete-orphan",
+    )
+
+
+class FriendlyMatchParticipant(Base):
+    __tablename__ = "friendly_match_participants"
+    __table_args__ = (
+        UniqueConstraint("match_id", "student_id", name="uq_friendly_match_participant"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    match_id = Column(Integer, ForeignKey("friendly_matches.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    invite_status = Column(String(24), nullable=False, default="invited")  # "joined" | "invited" | "declined" | "left"
+    solved_question_ids = Column(JSON, nullable=False, default=list)
+    question_progress = Column(JSON, nullable=False, default=dict)
+    solved_count = Column(Integer, nullable=False, default=0)
+    total_questions = Column(Integer, nullable=False, default=0)
+    all_solved_at = Column(DateTime(timezone=True), nullable=True)
+    finish_rank = Column(Integer, nullable=True)  # 1 | 2 | 3 | 4
+    medal = Column(String(16), nullable=True)  # "gold" | "silver" | "bronze" | "lost"
+    elapsed_seconds = Column(Integer, nullable=False, default=0)
+    joined_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    match = relationship("FriendlyMatch", back_populates="participants")
+    student = relationship("User", foreign_keys=[student_id])
+
+
+class FriendlyMatchMessage(Base):
+    __tablename__ = "friendly_match_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    match_id = Column(Integer, ForeignKey("friendly_matches.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    sender_name = Column(String(150), nullable=False)
+    message_type = Column(String(24), nullable=False, default="chat")  # "chat" | "problem_solved" | "podium" | "system"
+    content = Column(Text, nullable=False)
+    meta = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    match = relationship("FriendlyMatch")
+    student = relationship("User")

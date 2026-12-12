@@ -363,6 +363,8 @@ def list_question_bank(
     topic: Optional[str] = Query(default=None),
     topics: Optional[List[str]] = Query(default=None),
     question_type: Optional[str] = Query(default=None),
+    difficulty: Optional[str] = Query(default=None),
+    sort_by: Optional[str] = Query(default=None),
     is_practice: Optional[bool] = Query(default=None),
     search: Optional[str] = Query(default=None),
     page: Optional[int] = Query(default=None, ge=1),
@@ -420,21 +422,64 @@ def list_question_bank(
             | func.lower(QuestionBankItem.topic).like(term)
         )
 
-    total_count = query.count()
+    diff_filter = difficulty.strip().lower() if difficulty and difficulty.strip() else None
+    diff_sort_rank = {"easy": 0, "medium": 1, "hard": 2}
+
     ordered_query = query.order_by(
         QuestionBankItem.subject.asc(),
         QuestionBankItem.topic.asc(),
         QuestionBankItem.created_at.desc(),
     )
-    total_pages = None
-    if page is not None:
-        total_pages = max(1, (total_count + page_size - 1) // page_size)
-        safe_page = min(page, total_pages)
-        items = ordered_query.offset((safe_page - 1) * page_size).limit(page_size).all()
-        resp_page = safe_page
+
+    if diff_filter or sort_by == "difficulty":
+        all_candidates = ordered_query.all()
+        if diff_filter:
+            filtered_candidates = []
+            for row in all_candidates:
+                if row.question_type not in ("coding", "sql"):
+                    continue
+                row_diff = str((row.payload or {}).get("difficulty") or "Medium").strip().lower()
+                if row_diff == diff_filter:
+                    filtered_candidates.append(row)
+            all_candidates = filtered_candidates
+
+        if sort_by == "difficulty":
+            all_candidates.sort(
+                key=lambda row: (
+                    diff_sort_rank.get(
+                        str((row.payload or {}).get("difficulty") or "Medium").strip().lower(),
+                        3,
+                    )
+                    if row.question_type in ("coding", "sql")
+                    else 4,
+                    (row.subject or "").lower(),
+                    (row.topic or "").lower(),
+                    -row.id,
+                )
+            )
+
+        total_count = len(all_candidates)
+        total_pages = None
+        if page is not None:
+            total_pages = max(1, (total_count + page_size - 1) // page_size)
+            safe_page = min(page, total_pages)
+            start = (safe_page - 1) * page_size
+            items = all_candidates[start : start + page_size]
+            resp_page = safe_page
+        else:
+            items = all_candidates
+            resp_page = None
     else:
-        items = ordered_query.all()
-        resp_page = None
+        total_count = query.count()
+        total_pages = None
+        if page is not None:
+            total_pages = max(1, (total_count + page_size - 1) // page_size)
+            safe_page = min(page, total_pages)
+            items = ordered_query.offset((safe_page - 1) * page_size).limit(page_size).all()
+            resp_page = safe_page
+        else:
+            items = ordered_query.all()
+            resp_page = None
 
     grouped_map: dict[str, dict[str, List[QuestionBankItemOut]]] = defaultdict(lambda: defaultdict(list))
     out_items: List[QuestionBankItemOut] = []
