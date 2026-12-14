@@ -1,7 +1,7 @@
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import random
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session, selectinload
@@ -12,6 +12,7 @@ from app.db.session import get_db
 from app.models.entities import (
     CodingPracticeProgress,
     ObjectivePracticeProgress,
+    PracticeTopicOrder,
     Question,
     QuestionBankItem,
     Quiz,
@@ -877,13 +878,38 @@ _DIFFICULTY_MINUTES = {"Easy": 10, "Medium": 20, "Hard": 50}
 _DIFFICULTY_RANK = {"Easy": 0, "Medium": 1, "Hard": 2}
 
 
-def _practice_item_sort_key(item: QuestionBankItem):
-    """Canonical ordering: Topic -> Easy/Medium/Hard -> Admin practice_order -> Item ID."""
+def _load_practice_topic_rank_map(
+    db: Session, allowed_types: List[str]
+) -> Dict[Tuple[str, str], int]:
+    rows = (
+        db.query(PracticeTopicOrder)
+        .filter(PracticeTopicOrder.question_type.in_(allowed_types))
+        .order_by(PracticeTopicOrder.order_index.asc(), PracticeTopicOrder.id.asc())
+        .all()
+    )
+    return {
+        (row.question_type.lower(), row.topic_key.lower()): int(row.order_index)
+        for row in rows
+    }
+
+
+def _topic_sort_tuple(
+    qtype: str, topic_name: str, topic_rank_map: Optional[Dict[Tuple[str, str], int]] = None
+):
+    t_key = (topic_name or "").strip().lower()
+    t_rank = (topic_rank_map or {}).get(((qtype or "coding").lower(), t_key))
+    return (0, t_rank, t_key) if t_rank is not None else (1, 0, t_key)
+
+
+def _practice_item_sort_key(
+    item: QuestionBankItem, topic_rank_map: Optional[Dict[Tuple[str, str], int]] = None
+):
+    """Canonical ordering: Admin Topic Order -> Easy/Medium/Hard -> Admin practice_order -> Item ID."""
     _, topic, _, diff, _, _, _ = _extract_practice_meta(item)
     p_order = int(getattr(item, "practice_order", 0) or 0)
     order_tuple = (0, p_order) if p_order > 0 else (1, item.id)
     return (
-        topic.lower(),
+        _topic_sort_tuple(item.question_type, topic, topic_rank_map),
         _DIFFICULTY_RANK.get(diff, 1),
         order_tuple,
         item.id,
@@ -944,13 +970,14 @@ def list_coding_practice_questions(
 ):
     qt_norm = (question_type or "").strip().lower()
     allowed_types = [qt_norm] if qt_norm in {"coding", "sql"} else ["coding", "sql"]
+    topic_rank_map = _load_practice_topic_rank_map(db, allowed_types)
     bank_items = (
         db.query(QuestionBankItem)
         .filter(QuestionBankItem.question_type.in_(allowed_types))
         .order_by(QuestionBankItem.id.asc())
         .all()
     )
-    bank_items.sort(key=_practice_item_sort_key)
+    bank_items.sort(key=lambda it: _practice_item_sort_key(it, topic_rank_map))
     progress_rows = (
         db.query(CodingPracticeProgress)
         .filter(CodingPracticeProgress.student_id == student.id)
@@ -1094,19 +1121,28 @@ def list_coding_practice_questions(
             continue
         filtered_rows.append(row)
 
+    topic_qtype_ref = allowed_types[0] if len(allowed_types) == 1 else "coding"
     topics_out = [
         CodingPracticeTopicStatsOut(
             **{k: v for k, v in data.items() if k != "subtopics"},
             subtopics=sorted(data["subtopics"]),
         )
-        for data in sorted(topic_acc.values(), key=lambda x: x["topic"].lower())
+        for data in sorted(
+            topic_acc.values(),
+            key=lambda x: _topic_sort_tuple(topic_qtype_ref, x["topic"], topic_rank_map),
+        )
     ]
+
+    ordered_filter_topics = sorted(
+        all_topics,
+        key=lambda t: _topic_sort_tuple(topic_qtype_ref, t, topic_rank_map),
+    )
 
     return CodingPracticeListResponse(
         summary=summary,
         topics=topics_out,
         available_filters={
-            "topics": sorted(all_topics),
+            "topics": ordered_filter_topics,
             "subtopics": sorted(all_subtopics),
             "difficulties": ["Easy", "Medium", "Hard"],
             "databases": sorted(all_db_keys),
@@ -1138,13 +1174,14 @@ def get_coding_practice_question(
         .first()
     )
 
+    sibling_topic_ranks = _load_practice_topic_rank_map(db, [item.question_type])
     sibling_items = (
         db.query(QuestionBankItem)
         .filter(QuestionBankItem.question_type == item.question_type)
         .order_by(QuestionBankItem.id.asc())
         .all()
     )
-    sibling_items.sort(key=_practice_item_sort_key)
+    sibling_items.sort(key=lambda it: _practice_item_sort_key(it, sibling_topic_ranks))
     canonical_queue_ids = [row.id for row in sibling_items]
 
     _, topic, subtopic, diff, rec_mins, _, _ = _extract_practice_meta(item)

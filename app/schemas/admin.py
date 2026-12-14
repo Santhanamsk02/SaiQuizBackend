@@ -753,6 +753,16 @@ class PracticeOrderUpdateResponse(BaseModel):
     ordered_ids: List[int]
 
 
+class PracticeTopicOrderUpdateRequest(BaseModel):
+    question_type: Literal["coding", "sql"]
+    ordered_topics: List[str] = Field(min_length=1, max_length=500)
+
+
+class PracticeTopicOrderOut(BaseModel):
+    question_type: str
+    ordered_topics: List[str]
+
+
 class QuestionBankTopicGroup(BaseModel):
     topic: str
     count: int
@@ -772,6 +782,7 @@ class QuestionBankListResponse(BaseModel):
     total_pages: Optional[int] = None
     subjects: List[str]
     topics: List[str]
+    practice_topic_orders: Dict[str, List[str]] = Field(default_factory=dict)
     groups: List[QuestionBankSubjectGroup]
     items: List[QuestionBankItemOut]
 

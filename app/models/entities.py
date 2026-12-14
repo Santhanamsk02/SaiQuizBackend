@@ -440,3 +440,17 @@ class FriendlyMatchMessage(Base):
 
     match = relationship("FriendlyMatch")
     student = relationship("User")
+
+
+class PracticeTopicOrder(Base):
+    __tablename__ = "practice_topic_orders"
+    __table_args__ = (
+        UniqueConstraint("question_type", "topic_key", name="uq_practice_topic_order_type_key"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    question_type = Column(String(20), nullable=False, index=True)  # "coding" | "sql"
+    topic_key = Column(String(120), nullable=False)
+    topic_name = Column(String(120), nullable=False)
+    order_index = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)

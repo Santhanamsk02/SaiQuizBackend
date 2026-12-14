@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.security import hash_password
 from app.db.session import Base, SessionLocal, engine
-from app.models.entities import FriendlyMatch, FriendlyMatchMessage, FriendlyMatchParticipant, Roadmap, User  # noqa: F401
+from app.models.entities import FriendlyMatch, FriendlyMatchMessage, FriendlyMatchParticipant, PracticeTopicOrder, Roadmap, User  # noqa: F401
 
 
 def _ensure_missing_columns() -> None:

@@ -12,6 +12,7 @@ from app.db.session import get_db
 from app.models.entities import (
     CodingPracticeProgress,
     ObjectivePracticeProgress,
+    PracticeTopicOrder,
     Question,
     QuestionBankItem,
     Quiz,
@@ -32,6 +33,8 @@ from app.schemas.admin import (
     ParsedQuestionPreview,
     PracticeOrderUpdateRequest,
     PracticeOrderUpdateResponse,
+    PracticeTopicOrderOut,
+    PracticeTopicOrderUpdateRequest,
     QuestionBankItemCreate,
     QuestionBankItemOut,
     QuestionBankItemUpdate,
@@ -359,6 +362,23 @@ def download_docx_template(_: User = Depends(require_admin)):
 
 
 # ---------------- Question Bank ----------------
+def _load_admin_topic_order_maps(db: Session):
+    rows = (
+        db.query(PracticeTopicOrder)
+        .filter(PracticeTopicOrder.question_type.in_(["coding", "sql"]))
+        .order_by(PracticeTopicOrder.order_index.asc(), PracticeTopicOrder.id.asc())
+        .all()
+    )
+    rank_map: dict[tuple[str, str], int] = {}
+    lists_by_type: dict[str, List[str]] = {"coding": [], "sql": []}
+    for row in rows:
+        qt = row.question_type.lower()
+        rank_map[(qt, row.topic_key.lower())] = int(row.order_index)
+        if qt in lists_by_type:
+            lists_by_type[qt].append(row.topic_name)
+    return rank_map, lists_by_type
+
+
 def _to_bank_item_out(item: QuestionBankItem) -> QuestionBankItemOut:
     return QuestionBankItemOut(
         id=item.id,
@@ -448,6 +468,8 @@ def list_question_bank(
         QuestionBankItem.created_at.desc(),
     )
 
+    admin_topic_ranks, admin_topic_lists = _load_admin_topic_order_maps(db)
+
     if diff_filter or sort_by == "difficulty":
         all_candidates = ordered_query.all()
         if diff_filter:
@@ -470,6 +492,16 @@ def list_question_bank(
                     if row.question_type in ("coding", "sql")
                     else 4,
                     (row.subject or "").lower(),
+                    (
+                        0
+                        if (row.question_type.lower(), (row.topic or "").strip().lower())
+                        in admin_topic_ranks
+                        else 1
+                    ),
+                    admin_topic_ranks.get(
+                        (row.question_type.lower(), (row.topic or "").strip().lower()),
+                        0,
+                    ),
                     (row.topic or "").lower(),
                     0 if int(getattr(row, "practice_order", 0) or 0) > 0 else 1,
                     int(getattr(row, "practice_order", 0) or 0)
@@ -539,9 +571,96 @@ def list_question_bank(
         total_pages=total_pages,
         subjects=subjects_list,
         topics=topics_list,
+        practice_topic_orders=admin_topic_lists,
         groups=groups,
         items=out_items,
     )
+
+
+@router.get("/question-bank/practice-topic-order")
+def get_practice_topic_orders(
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Return ordered list of coding and SQL topics (with Easy/Medium/Hard counts) for admin reordering."""
+    rank_map, _ = _load_admin_topic_order_maps(db)
+    items = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.question_type.in_(["coding", "sql"]))
+        .all()
+    )
+
+    stats: dict[str, dict[str, dict]] = {"coding": {}, "sql": {}}
+    for item in items:
+        qt = (item.question_type or "").lower()
+        if qt not in stats:
+            continue
+        p = item.payload or {}
+        topic_name = (str(item.topic or p.get("topic") or "General").strip()) or "General"
+        t_key = topic_name.lower()
+        if t_key not in stats[qt]:
+            stats[qt][t_key] = {
+                "topic": topic_name,
+                "total": 0,
+                "easy": 0,
+                "medium": 0,
+                "hard": 0,
+            }
+        bucket = stats[qt][t_key]
+        bucket["total"] += 1
+        diff = str(p.get("difficulty") or "Medium").strip().capitalize()
+        if diff == "Easy":
+            bucket["easy"] += 1
+        elif diff == "Hard":
+            bucket["hard"] += 1
+        else:
+            bucket["medium"] += 1
+
+    result = {}
+    for qt in ("coding", "sql"):
+        entries = list(stats[qt].values())
+        entries.sort(
+            key=lambda e: (
+                0 if (qt, e["topic"].lower()) in rank_map else 1,
+                rank_map.get((qt, e["topic"].lower()), 0),
+                e["topic"].lower(),
+            )
+        )
+        result[qt] = entries
+    return result
+
+
+@router.post("/question-bank/practice-topic-order", response_model=PracticeTopicOrderOut)
+def update_practice_topic_order(
+    payload: PracticeTopicOrderUpdateRequest,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Persist custom display/navigation order of coding or SQL practice topics for students."""
+    qt = payload.question_type
+    seen_keys: set[str] = set()
+    cleaned: List[str] = []
+    for raw in payload.ordered_topics:
+        name = str(raw or "").strip()
+        key = name.lower()
+        if name and key not in seen_keys:
+            seen_keys.add(key)
+            cleaned.append(name)
+
+    db.query(PracticeTopicOrder).filter(PracticeTopicOrder.question_type == qt).delete(
+        synchronize_session=False
+    )
+    for idx, topic_name in enumerate(cleaned, start=1):
+        db.add(
+            PracticeTopicOrder(
+                question_type=qt,
+                topic_key=topic_name.lower(),
+                topic_name=topic_name,
+                order_index=idx,
+            )
+        )
+    db.commit()
+    return PracticeTopicOrderOut(question_type=qt, ordered_topics=cleaned)
 
 
 @router.post("/question-bank", response_model=QuestionBankItemOut, status_code=status.HTTP_201_CREATED)
