@@ -212,6 +212,7 @@ class CodingPracticeQuestionSummaryOut(BaseModel):
     sample_count: int
     database_key: str = ""
     database_name: str = ""
+    practice_order: int = 0
     status: str  # "unanswered" | "attempted" | "solved"
     best_passed_count: int = 0
     total_count: int = 0
@@ -254,6 +255,7 @@ class CodingPracticeDetailOut(BaseModel):
     question_type: str = "coding"
     payload: Dict[str, Any]
     progress: CodingPracticeProgressOut
+    queue_ids: List[int] = Field(default_factory=list)
 
 
 class CodingPracticeSaveRequest(BaseModel):

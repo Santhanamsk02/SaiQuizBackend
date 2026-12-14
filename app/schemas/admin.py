@@ -737,10 +737,20 @@ class QuestionBankItemOut(BaseModel):
     prompt: str
     marks: float
     is_practice: bool = True
+    practice_order: int = 0
     payload: Dict[str, Any]
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class PracticeOrderUpdateRequest(BaseModel):
+    ordered_ids: List[int] = Field(min_length=1, max_length=2000)
+
+
+class PracticeOrderUpdateResponse(BaseModel):
+    updated_count: int
+    ordered_ids: List[int]
 
 
 class QuestionBankTopicGroup(BaseModel):

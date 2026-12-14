@@ -874,6 +874,20 @@ def submit_attempt(
 
 
 _DIFFICULTY_MINUTES = {"Easy": 10, "Medium": 20, "Hard": 50}
+_DIFFICULTY_RANK = {"Easy": 0, "Medium": 1, "Hard": 2}
+
+
+def _practice_item_sort_key(item: QuestionBankItem):
+    """Canonical ordering: Topic -> Easy/Medium/Hard -> Admin practice_order -> Item ID."""
+    _, topic, _, diff, _, _, _ = _extract_practice_meta(item)
+    p_order = int(getattr(item, "practice_order", 0) or 0)
+    order_tuple = (0, p_order) if p_order > 0 else (1, item.id)
+    return (
+        topic.lower(),
+        _DIFFICULTY_RANK.get(diff, 1),
+        order_tuple,
+        item.id,
+    )
 
 
 def _extract_practice_meta(item: QuestionBankItem):
@@ -936,6 +950,7 @@ def list_coding_practice_questions(
         .order_by(QuestionBankItem.id.asc())
         .all()
     )
+    bank_items.sort(key=_practice_item_sort_key)
     progress_rows = (
         db.query(CodingPracticeProgress)
         .filter(CodingPracticeProgress.student_id == student.id)
@@ -1037,6 +1052,7 @@ def list_coding_practice_questions(
                 sample_count=s_count,
                 database_key=db_k,
                 database_name=db_n,
+                practice_order=int(getattr(item, "practice_order", 0) or 0),
                 status=st,
                 best_passed_count=(prog.best_passed_count or 0) if prog else 0,
                 total_count=(prog.total_count or tc_count) if prog else tc_count,
@@ -1122,6 +1138,15 @@ def get_coding_practice_question(
         .first()
     )
 
+    sibling_items = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.question_type == item.question_type)
+        .order_by(QuestionBankItem.id.asc())
+        .all()
+    )
+    sibling_items.sort(key=_practice_item_sort_key)
+    canonical_queue_ids = [row.id for row in sibling_items]
+
     _, topic, subtopic, diff, rec_mins, _, _ = _extract_practice_meta(item)
     view = build_student_question_view(item)
     return CodingPracticeDetailOut(
@@ -1136,6 +1161,7 @@ def get_coding_practice_question(
         question_type=item.question_type,
         payload=view["payload"],
         progress=_progress_to_out(item.id, prog),
+        queue_ids=canonical_queue_ids,
     )
 
 

@@ -30,6 +30,8 @@ from app.schemas.admin import (
     BulkUploadBankResponse,
     ParseUploadQuestionsResponse,
     ParsedQuestionPreview,
+    PracticeOrderUpdateRequest,
+    PracticeOrderUpdateResponse,
     QuestionBankItemCreate,
     QuestionBankItemOut,
     QuestionBankItemUpdate,
@@ -357,6 +359,21 @@ def download_docx_template(_: User = Depends(require_admin)):
 
 
 # ---------------- Question Bank ----------------
+def _to_bank_item_out(item: QuestionBankItem) -> QuestionBankItemOut:
+    return QuestionBankItemOut(
+        id=item.id,
+        subject=item.subject,
+        topic=item.topic,
+        question_type=item.question_type,
+        prompt=item.prompt,
+        marks=item.marks,
+        is_practice=bool(item.is_practice),
+        practice_order=int(getattr(item, "practice_order", 0) or 0),
+        payload=item.payload,
+        created_at=_ensure_utc(item.created_at),
+    )
+
+
 @router.get("/question-bank", response_model=QuestionBankListResponse)
 def list_question_bank(
     subject: Optional[str] = Query(default=None),
@@ -454,7 +471,11 @@ def list_question_bank(
                     else 4,
                     (row.subject or "").lower(),
                     (row.topic or "").lower(),
-                    -row.id,
+                    0 if int(getattr(row, "practice_order", 0) or 0) > 0 else 1,
+                    int(getattr(row, "practice_order", 0) or 0)
+                    if int(getattr(row, "practice_order", 0) or 0) > 0
+                    else row.id,
+                    row.id,
                 )
             )
 
@@ -484,17 +505,7 @@ def list_question_bank(
     grouped_map: dict[str, dict[str, List[QuestionBankItemOut]]] = defaultdict(lambda: defaultdict(list))
     out_items: List[QuestionBankItemOut] = []
     for item in items:
-        item_out = QuestionBankItemOut(
-            id=item.id,
-            subject=item.subject,
-            topic=item.topic,
-            question_type=item.question_type,
-            prompt=item.prompt,
-            marks=item.marks,
-            is_practice=bool(item.is_practice),
-            payload=item.payload,
-            created_at=_ensure_utc(item.created_at),
-        )
+        item_out = _to_bank_item_out(item)
         out_items.append(item_out)
         grouped_map[item.subject][item.topic].append(item_out)
 
@@ -552,17 +563,7 @@ def create_bank_item(
     db.add(item)
     db.commit()
     db.refresh(item)
-    return QuestionBankItemOut(
-        id=item.id,
-        subject=item.subject,
-        topic=item.topic,
-        question_type=item.question_type,
-        prompt=item.prompt,
-        marks=item.marks,
-        is_practice=bool(item.is_practice),
-        payload=item.payload,
-        created_at=_ensure_utc(item.created_at),
-    )
+    return _to_bank_item_out(item)
 
 
 @router.get("/question-bank/{item_id}", response_model=QuestionBankItemOut)
@@ -574,17 +575,7 @@ def get_bank_item(
     item = db.get(QuestionBankItem, item_id)
     if not item:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question bank item not found.")
-    return QuestionBankItemOut(
-        id=item.id,
-        subject=item.subject,
-        topic=item.topic,
-        question_type=item.question_type,
-        prompt=item.prompt,
-        marks=item.marks,
-        is_practice=bool(item.is_practice),
-        payload=item.payload,
-        created_at=_ensure_utc(item.created_at),
-    )
+    return _to_bank_item_out(item)
 
 
 @router.patch("/question-bank/{item_id}", response_model=QuestionBankItemOut)
@@ -630,17 +621,43 @@ def update_bank_item(
 
     db.commit()
     db.refresh(item)
-    return QuestionBankItemOut(
-        id=item.id,
-        subject=item.subject,
-        topic=item.topic,
-        question_type=item.question_type,
-        prompt=item.prompt,
-        marks=item.marks,
-        is_practice=bool(item.is_practice),
-        payload=item.payload,
-        created_at=_ensure_utc(item.created_at),
+    return _to_bank_item_out(item)
+
+
+@router.post("/question-bank/practice-order", response_model=PracticeOrderUpdateResponse)
+def update_practice_question_order(
+    payload: PracticeOrderUpdateRequest,
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Persist custom Easy/Medium/Hard practice order for a list of question bank IDs."""
+    seen: set[int] = set()
+    ordered_ids: List[int] = []
+    for raw_id in payload.ordered_ids:
+        qid = int(raw_id)
+        if qid > 0 and qid not in seen:
+            seen.add(qid)
+            ordered_ids.append(qid)
+
+    if not ordered_ids:
+        return PracticeOrderUpdateResponse(updated_count=0, ordered_ids=[])
+
+    rows = (
+        db.query(QuestionBankItem)
+        .filter(QuestionBankItem.id.in_(ordered_ids))
+        .all()
     )
+    by_id = {row.id: row for row in rows}
+
+    updated = 0
+    for idx, qid in enumerate(ordered_ids, start=1):
+        row = by_id.get(qid)
+        if row is not None:
+            row.practice_order = idx
+            updated += 1
+
+    db.commit()
+    return PracticeOrderUpdateResponse(updated_count=updated, ordered_ids=ordered_ids)
 
 
 @router.post("/question-bank/bulk-delete", response_model=BulkDeleteBankResponse)
@@ -715,20 +732,7 @@ async def upload_questions_to_bank(
 
     return BulkUploadBankResponse(
         imported_count=len(created_items),
-        items=[
-            QuestionBankItemOut(
-                id=item.id,
-                subject=item.subject,
-                topic=item.topic,
-                question_type=item.question_type,
-                prompt=item.prompt,
-                marks=item.marks,
-                is_practice=bool(item.is_practice),
-                payload=item.payload,
-                created_at=_ensure_utc(item.created_at),
-            )
-            for item in created_items
-        ],
+        items=[_to_bank_item_out(item) for item in created_items],
     )
 
 

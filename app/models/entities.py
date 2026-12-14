@@ -59,6 +59,7 @@ class QuestionBankItem(Base):
     prompt = Column(Text, nullable=False)
     marks = Column(Float, nullable=False, default=1.0)
     is_practice = Column(Boolean, nullable=False, default=True, index=True)
+    practice_order = Column(Integer, nullable=False, default=0)
     payload = Column(JSON, nullable=False)
     created_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)

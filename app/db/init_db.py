@@ -30,6 +30,7 @@ def _ensure_missing_columns() -> None:
         ],
         "question_bank": [
             ("is_practice", "BOOLEAN NOT NULL DEFAULT 1" if is_sqlite else "BOOLEAN NOT NULL DEFAULT TRUE"),
+            ("practice_order", "INTEGER NOT NULL DEFAULT 0"),
         ],
         "quiz_attempts": [
             ("attempt_number", "INTEGER NOT NULL DEFAULT 1"),
