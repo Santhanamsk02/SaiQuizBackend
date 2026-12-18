@@ -4,7 +4,31 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.security import hash_password
 from app.db.session import Base, SessionLocal, engine
-from app.models.entities import FriendlyMatch, FriendlyMatchMessage, FriendlyMatchParticipant, PracticeTopicOrder, Roadmap, User  # noqa: F401
+from app.models.entities import (  # noqa: F401
+    ChatSummary,
+    CustomMilestone,
+    DailyProgress,
+    FriendlyMatch,
+    FriendlyMatchMessage,
+    FriendlyMatchParticipant,
+    HintLadderProgress,
+    MoodLog,
+    PracticeTopicOrder,
+    Reflection,
+    RevisionCard,
+    Roadmap,
+    SingaariChatMessageRow,
+    SingaariChatSession,
+    SingaariFeedback,
+    SingaariSetting,
+    SpacedRepetitionItem,
+    StreakRecord,
+    StudyPlan,
+    TourProgress,
+    User,
+    UserGoal,
+    XpBadgeRecord,
+)
 
 
 def _ensure_missing_columns() -> None:
@@ -52,6 +76,12 @@ def _ensure_missing_columns() -> None:
         "course_subtopics": [
             ("is_published", "BOOLEAN NOT NULL DEFAULT 1" if is_sqlite else "BOOLEAN NOT NULL DEFAULT TRUE"),
             ("quiz_id", "INTEGER"),
+        ],
+        "singaari_settings": [
+            ("nickname", "VARCHAR(80)"),
+            ("chat_enabled", "BOOLEAN NOT NULL DEFAULT 1" if is_sqlite else "BOOLEAN NOT NULL DEFAULT TRUE"),
+            ("equipped_outfit", "VARCHAR(40) NOT NULL DEFAULT 'classic_hoodie'"),
+            ("equipped_accessory", "VARCHAR(40) NOT NULL DEFAULT 'pencil_bun'"),
         ],
     }
 

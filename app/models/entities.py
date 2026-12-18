@@ -454,3 +454,276 @@ class PracticeTopicOrder(Base):
     topic_name = Column(String(120), nullable=False)
     order_index = Column(Integer, nullable=False, default=0)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+
+class UserGoal(Base):
+    __tablename__ = "user_goals"
+    __table_args__ = (
+        UniqueConstraint("student_id", "date_key", name="uq_user_goal_student_date"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    date_key = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD in student's local TZ
+    java_target = Column(Integer, nullable=False, default=2)
+    sql_target = Column(Integer, nullable=False, default=2)
+    mcq_target = Column(Integer, nullable=False, default=0)
+    study_minutes_target = Column(Integer, nullable=False, default=0)
+    edit_count = Column(Integer, nullable=False, default=0)
+    mood = Column(String(20), nullable=True)  # "happy" | "neutral" | "tired"
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+
+
+class DailyProgress(Base):
+    __tablename__ = "daily_progress"
+    __table_args__ = (
+        UniqueConstraint("student_id", "date_key", name="uq_daily_progress_student_date"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    date_key = Column(String(10), nullable=False, index=True)
+    java_solved = Column(Integer, nullable=False, default=0)
+    sql_solved = Column(Integer, nullable=False, default=0)
+    mcq_solved = Column(Integer, nullable=False, default=0)
+    study_minutes = Column(Integer, nullable=False, default=0)
+    java_attempts = Column(Integer, nullable=False, default=0)
+    sql_attempts = Column(Integer, nullable=False, default=0)
+    mcq_attempts = Column(Integer, nullable=False, default=0)
+    mcq_correct = Column(Integer, nullable=False, default=0)
+    errors_count = Column(Integer, nullable=False, default=0)
+    matches_won = Column(Integer, nullable=False, default=0)
+    matches_lost = Column(Integer, nullable=False, default=0)
+    goal_completed_celebrated = Column(Boolean, nullable=False, default=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+
+
+class StreakRecord(Base):
+    __tablename__ = "streaks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    current_streak = Column(Integer, nullable=False, default=0)
+    longest_streak = Column(Integer, nullable=False, default=0)
+    last_active_date = Column(String(10), nullable=True)
+    freeze_week_key = Column(String(12), nullable=True)
+    freeze_used_dates = Column(JSON, nullable=False, default=list)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+
+
+class XpBadgeRecord(Base):
+    __tablename__ = "xp_badges"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    total_xp = Column(Integer, nullable=False, default=0)
+    level = Column(Integer, nullable=False, default=1)
+    badges = Column(JSON, nullable=False, default=list)
+    total_java_runs = Column(Integer, nullable=False, default=0)
+    total_sql_runs = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+
+
+class SingaariSetting(Base):
+    __tablename__ = "singaari_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    nickname = Column(String(80), nullable=True)
+    tanglish_enabled = Column(Boolean, nullable=False, default=False)
+    nudge_frequency = Column(String(16), nullable=False, default="normal")  # "high" | "normal" | "low" | "off"
+    chat_enabled = Column(Boolean, nullable=False, default=True)
+    sound_enabled = Column(Boolean, nullable=False, default=False)
+    avatar_hidden = Column(Boolean, nullable=False, default=False)
+    browser_notifications = Column(Boolean, nullable=False, default=False)
+    equipped_outfit = Column(String(40), nullable=False, default="classic_hoodie")
+    equipped_accessory = Column(String(40), nullable=False, default="pencil_bun")
+    snoozed_date = Column(String(10), nullable=True)
+    tour_status = Column(String(20), nullable=False, default="not_started")
+    tour_step = Column(Integer, nullable=False, default=0)
+    welcome_seen = Column(Boolean, nullable=False, default=False)
+    last_goal_prompt_date = Column(String(10), nullable=True)
+    last_weekly_summary_week = Column(String(12), nullable=True)
+    last_nudge_at = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+
+
+class TourProgress(Base):
+    __tablename__ = "tour_progress"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    status = Column(String(20), nullable=False, default="not_started")  # "not_started" | "in_progress" | "completed" | "dismissed"
+    current_step = Column(Integer, nullable=False, default=0)
+    completed_steps = Column(JSON, nullable=False, default=list)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+
+
+class ChatSummary(Base):
+    __tablename__ = "chat_summary"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    summary_text = Column(Text, nullable=False, default="")
+    recent_messages = Column(JSON, nullable=False, default=list)  # Last 12 messages {role, content, created_at}
+    preferences = Column(JSON, nullable=False, default=dict)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+
+
+class MoodLog(Base):
+    __tablename__ = "mood_log"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    date_key = Column(String(10), nullable=False, index=True)
+    mood = Column(String(20), nullable=False)  # "happy" | "neutral" | "tired"
+    note = Column(String(200), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    student = relationship("User")
+
+
+class SingaariChatSession(Base):
+    __tablename__ = "singaari_chat_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    date_key = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD local day bucket
+    title = Column(String(140), nullable=False, default="New Study Chat")
+    language = Column(String(12), nullable=False, default="en")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+    student = relationship("User")
+    messages = relationship(
+        "SingaariChatMessageRow",
+        back_populates="session",
+        order_by="SingaariChatMessageRow.id",
+        cascade="all, delete-orphan",
+    )
+
+
+class SingaariChatMessageRow(Base):
+    __tablename__ = "singaari_chat_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(Integer, ForeignKey("singaari_chat_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    role = Column(String(20), nullable=False)  # "user" | "assistant"
+    content = Column(Text, nullable=False)
+    meta = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    session = relationship("SingaariChatSession", back_populates="messages")
+
+
+class RevisionCard(Base):
+    __tablename__ = "revision_cards"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    source_type = Column(String(30), nullable=False, default="java")  # "java" | "sql" | "mcq" | "concept"
+    bank_item_id = Column(Integer, nullable=True, index=True)
+    topic = Column(String(120), nullable=False, default="General")
+    front = Column(Text, nullable=False)
+    back = Column(Text, nullable=False)
+    tag = Column(String(40), nullable=False, default="Review")  # "Review" | "Quick revisit"
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    student = relationship("User")
+
+
+class SpacedRepetitionItem(Base):
+    __tablename__ = "spaced_repetition_queue"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    card_id = Column(Integer, ForeignKey("revision_cards.id", ondelete="CASCADE"), nullable=False, index=True)
+    interval_days = Column(Integer, nullable=False, default=1)  # 1 | 3 | 7
+    due_date = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD
+    review_count = Column(Integer, nullable=False, default=0)
+    last_reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    is_mastered = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    card = relationship("RevisionCard")
+
+
+class HintLadderProgress(Base):
+    __tablename__ = "hint_ladder_progress"
+    __table_args__ = (
+        UniqueConstraint("student_id", "bank_item_id", name="uq_hint_ladder_student_item"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    bank_item_id = Column(Integer, ForeignKey("question_bank.id", ondelete="CASCADE"), nullable=False, index=True)
+    max_level_unlocked = Column(Integer, nullable=False, default=0)  # 0 | 1 | 2 | 3
+    solution_viewed = Column(Boolean, nullable=False, default=False)
+    hints_cache = Column(JSON, nullable=False, default=dict)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+
+class StudyPlan(Base):
+    __tablename__ = "study_plans"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(160), nullable=False)
+    focus_track = Column(String(30), nullable=False, default="both")  # "java" | "sql" | "mcq" | "both"
+    target_date = Column(String(10), nullable=True)
+    items = Column(JSON, nullable=False, default=list)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+
+class Reflection(Base):
+    __tablename__ = "reflections"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    date_key = Column(String(10), nullable=False, index=True)
+    learned_note = Column(Text, nullable=False, default="")
+    stuck_note = Column(Text, nullable=False, default="")
+    next_step_note = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class SingaariFeedback(Base):
+    __tablename__ = "singaari_feedback"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    category = Column(String(32), nullable=False, default="general")  # "general" | "helpful" | "bug" | "tone"
+    rating = Column(Integer, nullable=False, default=5)
+    comment = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class CustomMilestone(Base):
+    __tablename__ = "custom_milestones"
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(140), nullable=False)
+    target_metric = Column(String(32), nullable=False, default="total_solved")  # "total_solved" | "streak" | "xp"
+    target_value = Column(Integer, nullable=False, default=10)
+    is_achieved = Column(Boolean, nullable=False, default=False)
+    achieved_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
