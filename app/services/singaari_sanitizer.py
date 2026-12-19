@@ -82,5 +82,44 @@ def sanitize_singaari_text(text: str, max_length: int = 1800) -> str:
     return cleaned
 
 
+ALLOWED_EMOTIONS = {
+    "neutral",
+    "happy",
+    "welcoming",
+    "curious",
+    "listening",
+    "thinking",
+    "explaining",
+    "encouraging",
+    "proud",
+    "cheering",
+    "celebrating",
+    "concerned",
+    "comforting",
+    "reassuring",
+    "surprised",
+    "sleepy",
+    "focused",
+    "relieved",
+    "playful",
+    "apologetic",
+    "shy",
+}
+
+_EMOTION_TAG_RE = re.compile(r"^\s*\[emotion\s*:\s*([a-zA-Z_\-]+)\s*\]\s*", re.IGNORECASE)
+
+
+def extract_emotion_tag(text: str) -> tuple[str | None, str]:
+    """Extract and strip a leading [emotion:...] tag validated against ALLOWED_EMOTIONS."""
+    if not text:
+        return None, ""
+    m = _EMOTION_TAG_RE.match(text)
+    if not m:
+        return None, text
+    raw_name = m.group(1).strip().lower().replace("-", "_")
+    emotion = raw_name if raw_name in ALLOWED_EMOTIONS else None
+    return emotion, text[m.end():]
+
+
 def contains_emoji(text: str) -> bool:
     return bool(_EMOJI_RE.search(text or ""))

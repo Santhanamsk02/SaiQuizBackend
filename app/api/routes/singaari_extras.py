@@ -24,11 +24,9 @@ from app.models.entities import (
     ObjectivePracticeProgress,
     QuestionBankItem,
     Reflection,
-    RevisionCard,
     SingaariChatMessageRow,
     SingaariChatSession,
     SingaariFeedback,
-    SpacedRepetitionItem,
     StudyPlan,
     User,
 )
@@ -47,17 +45,27 @@ router = APIRouter(prefix="/student/singaari", tags=["Singaari Part 7"])
 OUTFIT_CATALOG = [
     {"id": "classic_hoodie", "name": "Indigo Hoodie", "unlock_type": "default", "requirement": 0, "description": "Default cozy study hoodie."},
     {"id": "sage_kurta", "name": "Sage Kurta", "unlock_type": "xp", "requirement": 50, "description": "Unlock at 50 XP."},
+    {"id": "coral_cardigan", "name": "Coral Cardigan", "unlock_type": "xp", "requirement": 150, "description": "Soft studio knit. Unlock at 150 XP."},
     {"id": "sky_sweater", "name": "Sky Knit Sweater", "unlock_type": "streak", "requirement": 3, "description": "Unlock with a 3-day streak."},
-    {"id": "midnight_jacket", "name": "Midnight Jacket", "unlock_type": "xp", "requirement": 250, "description": "Unlock at 250 XP."},
+    {"id": "midnight_jacket", "name": "Midnight Varsity", "unlock_type": "xp", "requirement": 250, "description": "Unlock at 250 XP."},
     {"id": "royal_coder", "name": "Royal Blazer", "unlock_type": "streak", "requirement": 7, "description": "Unlock with a 7-day streak."},
+    {"id": "mint_labcoat", "name": "Mint Lab Coat", "unlock_type": "xp", "requirement": 400, "description": "Crisp coder coat. Unlock at 400 XP."},
+    {"id": "kanjeevaram_saree", "name": "Silk Temple Saree", "unlock_type": "streak", "requirement": 10, "description": "Festive zari drape. Unlock with a 10-day streak."},
+    {"id": "sunset_hanbok", "name": "Sunset Wrap Top", "unlock_type": "xp", "requirement": 600, "description": "Ribbon crossover top. Unlock at 600 XP."},
+    {"id": "starlight_cape", "name": "Starlight Capelet", "unlock_type": "streak", "requirement": 14, "description": "Twilight velvet cape. Unlock with a 14-day streak."},
 ]
 
 ACCESSORY_CATALOG = [
     {"id": "pencil_bun", "name": "Study Pencil", "unlock_type": "default", "requirement": 0, "description": "Always ready to sketch logic."},
     {"id": "glasses", "name": "Focus Glasses", "unlock_type": "xp", "requirement": 100, "description": "Unlock at 100 XP."},
+    {"id": "ribbon_bow", "name": "Velvet Hair Bow", "unlock_type": "xp", "requirement": 120, "description": "Unlock at 120 XP."},
     {"id": "headphones", "name": "Focus Headphones", "unlock_type": "streak", "requirement": 3, "description": "Unlock with a 3-day streak."},
+    {"id": "jasmine_gajra", "name": "Jasmine Gajra", "unlock_type": "streak", "requirement": 5, "description": "Fresh flower garland. Unlock with a 5-day streak."},
     {"id": "sparkle_clip", "name": "Starlight Clip", "unlock_type": "xp", "requirement": 200, "description": "Unlock at 200 XP."},
+    {"id": "round_gold_specs", "name": "Round Gold Specs", "unlock_type": "xp", "requirement": 300, "description": "Vintage round frames. Unlock at 300 XP."},
     {"id": "cup", "name": "Warm Tea Cup", "unlock_type": "streak", "requirement": 7, "description": "Unlock with a 7-day streak."},
+    {"id": "beret_cap", "name": "Artist Beret", "unlock_type": "xp", "requirement": 500, "description": "Plum studio beret. Unlock at 500 XP."},
+    {"id": "gold_crown", "name": "Scholar Tiara", "unlock_type": "streak", "requirement": 21, "description": "Unlock with a 21-day streak."},
 ]
 
 
@@ -221,21 +229,6 @@ class ExplainSimplyReq(BaseModel):
 
 class HintUnlockReq(BaseModel):
     reply_language: Literal["en", "ta"] = "en"
-
-
-class GenerateCardsReq(BaseModel):
-    bank_item_id: Optional[int] = None
-    source_type: Literal["java", "sql", "mcq", "concept"] = "java"
-    topic: str = Field("General", max_length=120)
-    title: str = Field("", max_length=180)
-    outcome: Literal["solved", "failed", "wrong_mcq"] = "solved"
-    due_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
-    reply_language: Literal["en", "ta"] = "en"
-
-
-class ReviewCardReq(BaseModel):
-    remembered: bool
-    today_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
 class StudyPlanReq(BaseModel):
@@ -692,171 +685,7 @@ def reveal_solution_after_ladder(
     return {"solution_viewed": True, "solution": ref_solution}
 
 
-# ---- 3. Revision Cards & Spaced Repetition (1, 3, 7 days) ----
-
-@router.get("/revision-cards")
-def list_revision_cards(
-    date_key: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"),
-    current_student: User = Depends(require_student),
-    db: Session = Depends(get_db),
-):
-    rows = (
-        db.query(SpacedRepetitionItem, RevisionCard)
-        .join(RevisionCard, SpacedRepetitionItem.card_id == RevisionCard.id)
-        .filter(SpacedRepetitionItem.student_id == current_student.id)
-        .order_by(SpacedRepetitionItem.is_mastered.asc(), SpacedRepetitionItem.due_date.asc())
-        .all()
-    )
-    cards = []
-    due_count = 0
-    quick_revisit_count = 0
-    for q, c in rows:
-        is_due = (not q.is_mastered) and (q.due_date <= date_key)
-        if is_due:
-            due_count += 1
-        if c.tag == "Quick revisit" and not q.is_mastered:
-            quick_revisit_count += 1
-        cards.append({
-            "queue_id": q.id,
-            "card_id": c.id,
-            "source_type": c.source_type,
-            "topic": c.topic,
-            "tag": c.tag,
-            "front": sanitize_singaari_text(c.front),
-            "back": sanitize_singaari_text(c.back),
-            "interval_days": q.interval_days,
-            "due_date": q.due_date,
-            "review_count": q.review_count,
-            "is_mastered": bool(q.is_mastered),
-            "is_due": is_due,
-        })
-    return {
-        "due_count": due_count,
-        "quick_revisit_count": quick_revisit_count,
-        "total_count": len(cards),
-        "cards": cards,
-    }
-
-
-@router.post("/revision-cards/generate")
-def generate_revision_cards(
-    payload: GenerateCardsReq,
-    current_student: User = Depends(require_student),
-    db: Session = Depends(get_db),
-):
-    # Prevent duplicate cards for the same bank_item_id + tag
-    if payload.bank_item_id:
-        tag = "Review" if payload.outcome == "solved" else "Quick revisit"
-        existing = (
-            db.query(RevisionCard)
-            .filter(
-                RevisionCard.student_id == current_student.id,
-                RevisionCard.bank_item_id == payload.bank_item_id,
-                RevisionCard.tag == tag,
-            )
-            .first()
-        )
-        if existing:
-            return {"created": 0, "message": "Cards already in your revision queue."}
-
-    label = payload.title or payload.topic or "this problem"
-    due = payload.due_date
-    created_cards = []
-
-    if payload.outcome == "solved":
-        pairs = [
-            (
-                f"What core pattern helped solve {label} ({payload.topic})?",
-                f"Review your winning {payload.source_type.upper()} approach for {label}, especially how you handled the main logic.",
-            ),
-            (
-                f"What edge case should you always check in {payload.topic} problems?",
-                "Check empty inputs, single items, duplicates, NULL values, and exact tie-breaking or sorting order.",
-            ),
-        ]
-        tag = "Review"
-        interval = 1
-    else:
-        pairs = [
-            (
-                f"Quick revisit: {label} ({payload.topic})",
-                "Re-read the prompt calmly, trace one small example by hand, and spot the step where your answer diverged.",
-            ),
-        ]
-        tag = "Quick revisit"
-        interval = 1
-
-    for front, back in pairs:
-        card = RevisionCard(
-            student_id=current_student.id,
-            source_type=payload.source_type,
-            bank_item_id=payload.bank_item_id,
-            topic=payload.topic or "General",
-            front=sanitize_singaari_text(front),
-            back=sanitize_singaari_text(back),
-            tag=tag,
-        )
-        db.add(card)
-        db.flush()
-        sr = SpacedRepetitionItem(
-            student_id=current_student.id,
-            card_id=card.id,
-            interval_days=interval,
-            due_date=due,
-        )
-        db.add(sr)
-        created_cards.append(card.id)
-
-    db.commit()
-    return {"created": len(created_cards), "tag": tag}
-
-
-@router.post("/revision-cards/{queue_id}/review")
-def review_revision_card(
-    queue_id: int,
-    payload: ReviewCardReq,
-    current_student: User = Depends(require_student),
-    db: Session = Depends(get_db),
-):
-    sr = (
-        db.query(SpacedRepetitionItem)
-        .filter(
-            SpacedRepetitionItem.id == queue_id,
-            SpacedRepetitionItem.student_id == current_student.id,
-        )
-        .first()
-    )
-    if not sr:
-        raise HTTPException(status_code=404, detail="Revision card not found.")
-
-    today = date.fromisoformat(payload.today_date)
-    sr.review_count = (sr.review_count or 0) + 1
-    sr.last_reviewed_at = _utc_now()
-
-    if payload.remembered:
-        if sr.interval_days < 3:
-            sr.interval_days = 3
-            sr.due_date = (today + timedelta(days=3)).isoformat()
-        elif sr.interval_days < 7:
-            sr.interval_days = 7
-            sr.due_date = (today + timedelta(days=7)).isoformat()
-        else:
-            sr.is_mastered = True
-    else:
-        sr.interval_days = 1
-        sr.due_date = (today + timedelta(days=1)).isoformat()
-        sr.is_mastered = False
-
-    db.commit()
-    return {
-        "queue_id": sr.id,
-        "interval_days": sr.interval_days,
-        "due_date": sr.due_date,
-        "is_mastered": bool(sr.is_mastered),
-    }
-
-
-# ---- 4. Social: Match Recap ----
+# ---- 3. Social: Match Recap ----
 
 @router.get("/match-recap/{match_id}")
 def get_friendly_match_recap(

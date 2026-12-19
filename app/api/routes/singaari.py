@@ -54,7 +54,7 @@ from app.services.llm_gateway import (
 )
 from app.services.llm_gateway.base import LLMMessage, LLMProviderError, LLMRequest
 from app.services.singaari_prompt import build_singaari_system_prompt
-from app.services.singaari_sanitizer import sanitize_singaari_text
+from app.services.singaari_sanitizer import extract_emotion_tag, sanitize_singaari_text
 
 router = APIRouter(prefix="/student/singaari", tags=["Singaari Study Buddy"])
 admin_router = APIRouter(prefix="/admin/singaari", tags=["Singaari Admin"])
@@ -1108,22 +1108,42 @@ async def singaari_chat(
     if not payload.stream:
         try:
             resp = await gateway.complete(llm_req)
-            safe_text = sanitize_singaari_text(resp.text) or _build_fallback_chat_reply(payload.language)
+            parsed_emotion, stripped_text = extract_emotion_tag(resp.text)
+            safe_text = sanitize_singaari_text(stripped_text) or _build_fallback_chat_reply(payload.language)
             if can_cache:
                 gateway.store_cached_faq(payload.language, clean_user_msg, resp)
             _persist_turn(safe_text)
-            return {"text": safe_text, "fallback": False, "provider": resp.provider}
+            return {
+                "text": safe_text,
+                "emotion": parsed_emotion,
+                "fallback": False,
+                "provider": resp.provider,
+            }
         except (AllKeysExhaustedError, LLMProviderError):
             fallback = sanitize_singaari_text(_build_fallback_chat_reply(payload.language))
             _persist_turn(fallback)
-            return {"text": fallback, "fallback": True}
+            return {"text": fallback, "emotion": "apologetic", "fallback": True}
 
     # SSE streaming response with instant fallback if all keys fail
     async def _event_stream():
         collected = []
         used_fallback = False
+        header_buf = ""
+        header_parsed = False
+        parsed_emotion = None
         try:
             async for chunk in gateway.stream(llm_req):
+                if not header_parsed:
+                    header_buf += chunk
+                    if len(header_buf) < 40 and "[" in header_buf and "]" not in header_buf:
+                        continue
+                    header_parsed = True
+                    parsed_emotion, remaining = extract_emotion_tag(header_buf)
+                    if parsed_emotion:
+                        yield f"data: {json.dumps({'emotion': parsed_emotion})}\n\n"
+                    chunk = remaining
+                    if not chunk:
+                        continue
                 safe_chunk = sanitize_singaari_text(chunk, max_length=2000)
                 # Preserve single leading/trailing spaces between tokens when stripping emojis
                 if chunk and chunk.startswith(" ") and safe_chunk and not safe_chunk.startswith(" "):
@@ -1133,10 +1153,20 @@ async def singaari_chat(
                 if safe_chunk:
                     collected.append(safe_chunk)
                     yield f"data: {json.dumps({'token': safe_chunk})}\n\n"
+            if not header_parsed and header_buf:
+                parsed_emotion, remaining = extract_emotion_tag(header_buf)
+                if parsed_emotion:
+                    yield f"data: {json.dumps({'emotion': parsed_emotion})}\n\n"
+                safe_rem = sanitize_singaari_text(remaining, max_length=2000)
+                if safe_rem:
+                    collected.append(safe_rem)
+                    yield f"data: {json.dumps({'token': safe_rem})}\n\n"
         except (AllKeysExhaustedError, LLMProviderError):
             used_fallback = True
+            parsed_emotion = "apologetic"
             fallback_text = sanitize_singaari_text(_build_fallback_chat_reply(payload.language))
             collected = [fallback_text]
+            yield f"data: {json.dumps({'emotion': 'apologetic'})}\n\n"
             yield f"data: {json.dumps({'token': fallback_text})}\n\n"
 
         final_text = sanitize_singaari_text("".join(collected)) or _build_fallback_chat_reply(payload.language)
@@ -1148,7 +1178,7 @@ async def singaari_chat(
                 LLMResponse(text=final_text, provider="cache", model="", key_slot=0, latency_ms=0),
             )
         _persist_turn(final_text)
-        yield f"data: {json.dumps({'done': True, 'text': final_text, 'fallback': used_fallback})}\n\n"
+        yield f"data: {json.dumps({'done': True, 'text': final_text, 'emotion': parsed_emotion, 'fallback': used_fallback})}\n\n"
 
     return StreamingResponse(
         _event_stream(),
